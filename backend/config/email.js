@@ -1,0 +1,494 @@
+const nodemailer = require("nodemailer");
+const {
+  CONFERENCE_TITLE,
+  createPaymentBillArtifactsFromPaymentData,
+  getCollegeLogoBuffer,
+} = require("../service/paymentBillService");
+require("dotenv").config();
+
+const transporter = nodemailer.createTransport({
+  service: "Gmail",
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS,
+  },
+});
+
+const escapeHtml = (value) =>
+  String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+const formatDateTime = (date) => {
+  if (!date) return "-";
+  const d = new Date(date);
+  if (Number.isNaN(d.getTime())) return escapeHtml(date);
+  return d.toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" });
+};
+
+const normalizeEventNames = (events) => {
+  if (!Array.isArray(events)) return [];
+  return events
+    .map((ev) => (typeof ev === "string" ? ev : ev?.name || ev?.title || ev?.id || ""))
+    .map((name) => String(name).trim())
+    .filter(Boolean);
+};
+
+const wrapEmail = ({ title, intro, content, footerNote }) => `
+  <div style="font-family:Arial,Helvetica,sans-serif;background:#f6f7fb;padding:24px;color:#111827;">
+    <div style="max-width:700px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden;">
+      <div style="background:#4c1d95;color:#ffffff;padding:18px 22px;">
+        <h2 style="margin:0;font-size:20px;">${escapeHtml(title)}</h2>
+      </div>
+      <div style="padding:22px;">
+        <p style="margin:0 0 14px 0;line-height:1.6;">${intro}</p>
+        ${content}
+      </div>
+      <div style="padding:16px 22px;background:#f9fafb;border-top:1px solid #e5e7eb;color:#6b7280;font-size:12px;line-height:1.6;">
+        ${
+          footerNote ||
+          "NEC Conference 2026 | This is an automated email. Please do not share your account credentials."
+        }
+      </div>
+    </div>
+  </div>
+`;
+
+const makeKeyValueRows = (items) =>
+  items
+    .map(
+      ([k, v]) => `
+        <tr>
+          <td style="padding:8px 10px;border:1px solid #e5e7eb;background:#f9fafb;font-weight:600;width:220px;">${escapeHtml(k)}</td>
+          <td style="padding:8px 10px;border:1px solid #e5e7eb;">${escapeHtml(v)}</td>
+        </tr>
+      `
+    )
+    .join("");
+
+const sendWelcomeEmail = async (userData) => {
+  const participantName = userData?.name || "Participant";
+  const mailOptions = {
+    from: process.env.EMAIL_USER,
+    to: userData?.email,
+    subject: "Registration Successful | NEC Conference 2026",
+    html: wrapEmail({
+      title: "Welcome to NEC Conference 2026",
+      intro: `Dear <strong>${escapeHtml(participantName)}</strong>, your account has been created successfully.`,
+      content: `
+        <table style="width:100%;border-collapse:collapse;font-size:14px;margin:14px 0;">
+          ${makeKeyValueRows([
+            ["Participant Name", participantName],
+            ["Email", userData?.email || "-"],
+            ["Department", userData?.department || "-"],
+            ["Role", userData?.role || "Participant"],
+            ["Registered On", formatDateTime(new Date())],
+          ])}
+        </table>
+        <p style="margin:12px 0 0 0;line-height:1.6;">You can now log in, choose tracks, and complete your registration payment.</p>
+      `,
+    }),
+  };
+
+  try {
+    await transporter.sendMail(mailOptions);
+    console.log("Welcome email sent to:", userData?.email);
+  } catch (error) {
+    console.error("Welcome Email Failed:", error.message);
+  }
+};
+
+const sendLoginAlert = async (userData) => {
+  const participantName = userData?.name || "Participant";
+  const mailOptions = {
+    from: process.env.EMAIL_USER,
+    to: userData?.email,
+    subject: "Login Alert | NEC Conference 2026",
+    html: wrapEmail({
+      title: "Login Notification",
+      intro: `Dear <strong>${escapeHtml(participantName)}</strong>, a login was detected on your NEC Conference account.`,
+      content: `
+        <table style="width:100%;border-collapse:collapse;font-size:14px;margin:14px 0;">
+          ${makeKeyValueRows([
+            ["Participant Name", participantName],
+            ["Email", userData?.email || "-"],
+            ["Login Time", formatDateTime(new Date())],
+          ])}
+        </table>
+        <p style="margin:12px 0 0 0;line-height:1.6;">If this was not you, please reset your password immediately and contact support.</p>
+      `,
+    }),
+  };
+  try {
+    await transporter.sendMail(mailOptions);
+    return true;
+  } catch (error) {
+    console.error("Login Alert Failed:", error.message);
+    return false;
+  }
+};
+
+const sendPasswordResetEmail = async (userData, resetUrl) => {
+  const participantName = userData?.name || "Participant";
+  const mailOptions = {
+    from: process.env.EMAIL_USER,
+    to: userData?.email,
+    subject: "Reset Your Password | NEC Conference 2026",
+    html: wrapEmail({
+      title: "Password Reset Request",
+      intro: `Dear <strong>${escapeHtml(participantName)}</strong>, we received a request to reset your NEC Conference password.`,
+      content: `
+        <table style="width:100%;border-collapse:collapse;font-size:14px;margin:14px 0;">
+          ${makeKeyValueRows([
+            ["Participant Name", participantName],
+            ["Email", userData?.email || "-"],
+            ["Requested At", formatDateTime(new Date())],
+            ["Link Valid For", "30 minutes"],
+          ])}
+        </table>
+        <div style="margin:18px 0;text-align:center;">
+          <a
+            href="${escapeHtml(resetUrl)}"
+            style="display:inline-block;padding:12px 22px;background:#7c3aed;color:#ffffff;text-decoration:none;border-radius:10px;font-weight:600;"
+          >
+            Reset Password
+          </a>
+        </div>
+        <p style="margin:12px 0 0 0;line-height:1.6;">If the button does not work, copy and paste this link into your browser:</p>
+        <p style="margin:8px 0 0 0;line-height:1.6;word-break:break-all;">
+          <a href="${escapeHtml(resetUrl)}">${escapeHtml(resetUrl)}</a>
+        </p>
+        <p style="margin:14px 0 0 0;line-height:1.6;">If you did not request this change, you can safely ignore this email.</p>
+      `,
+    }),
+  };
+
+  try {
+    await transporter.sendMail(mailOptions);
+    return true;
+  } catch (error) {
+    console.error("Password Reset Email Failed:", error.message);
+    return false;
+  }
+};
+
+const sendEventBookConfirmationEmail = async (userData, transactionId, amount, billData = {}) => {
+  try {
+    const billArtifacts = await createPaymentBillArtifactsFromPaymentData({
+      userData,
+      transactionId,
+      amount,
+      billData,
+    });
+
+    const bill = billArtifacts.bill;
+    const participantName = bill?.participant?.name || "Participant";
+    const participantEmail = bill?.participant?.email || "-";
+    const registeredEvents = normalizeEventNames(bill?.events);
+
+    if (!participantEmail || participantEmail === "-") {
+      console.warn("Payment Email Skipped: participant email missing");
+      return false;
+    }
+
+    const logoBuffer = getCollegeLogoBuffer();
+    const logoAttachmentCid = "nec-preconference-logo@paymentbill";
+    const qrAttachmentCid = "payment-bill-qr@necpreconference";
+    const attachments = [];
+
+    if (logoBuffer) {
+      attachments.push({
+        filename: "nec-logo.png",
+        content: logoBuffer,
+        cid: logoAttachmentCid,
+        contentType: "image/png",
+      });
+    }
+
+    if (billArtifacts?.qrPngBuffer) {
+      attachments.push({
+        filename: `nec-registration-${bill?.participant?.participantId || "participant"}.png`,
+        content: billArtifacts.qrPngBuffer,
+        cid: qrAttachmentCid,
+        contentType: "image/png",
+      });
+    }
+
+    if (billArtifacts?.pdfBuffer) {
+      attachments.push({
+        filename: billArtifacts.fileName,
+        content: billArtifacts.pdfBuffer,
+        contentType: "application/pdf",
+      });
+    }
+
+    const mailOptions = {
+      from: process.env.EMAIL_USER,
+      to: participantEmail,
+      subject: `PAYMENT BILL (PID) | ${CONFERENCE_TITLE}`,
+      attachments,
+      html: wrapEmail({
+        title: `${CONFERENCE_TITLE} Payment Bill`,
+        intro: `Dear <strong>${escapeHtml(participantName)}</strong>, your payment was successful. Your branded payment bill is attached as a PDF below, along with the venue verification QR code.`,
+        content: `
+          <div style="display:flex;align-items:center;gap:16px;margin:0 0 18px 0;padding:16px;border:1px solid #dbeafe;background:#eff6ff;border-radius:12px;">
+            ${
+              logoBuffer
+                ? `<img src="cid:${logoAttachmentCid}" alt="NEC Logo" style="width:68px;height:68px;object-fit:contain;background:#ffffff;border-radius:10px;padding:6px;border:1px solid #cbd5e1;" />`
+                : ""
+            }
+            <div>
+              <div style="font-size:18px;font-weight:700;color:#0f172a;">${escapeHtml(CONFERENCE_TITLE)}</div>
+              <div style="font-size:13px;color:#334155;margin-top:4px;">Official payment bill attached as PDF</div>
+            </div>
+          </div>
+
+          <div style="font-weight:600;margin:0 0 8px 0;">Participant Details</div>
+          <table style="width:100%;border-collapse:collapse;font-size:14px;margin:0 0 16px 0;">
+            ${makeKeyValueRows([
+              ["Registration ID", bill?.payment?.registrationId || "-"],
+              ["Participant ID", bill?.participant?.participantId || "-"],
+              ["Participant Name", participantName],
+              ["Email", participantEmail],
+              ["Phone", bill?.participant?.phone || "-"],
+              ["Department", bill?.participant?.department || "-"],
+              ["Year", bill?.participant?.year || "-"],
+              ["College / Organization", bill?.participant?.college || "-"],
+              ["Role", bill?.participant?.role || "Participant"],
+            ])}
+          </table>
+
+          <div style="font-weight:600;margin:0 0 8px 0;">Payment Details</div>
+          <table style="width:100%;border-collapse:collapse;font-size:14px;margin:0 0 16px 0;">
+            ${makeKeyValueRows([
+              ["Payment Status", bill?.payment?.status || "Paid"],
+              ["Payment Amount", `${bill?.payment?.currency || "INR"} ${Number(bill?.payment?.amount || 0).toFixed(2)}`],
+              ["Order ID", bill?.payment?.orderId || "-"],
+              ["Payment ID", bill?.payment?.paymentId || "-"],
+              ["Transaction ID", bill?.payment?.transactionId || "-"],
+              ["UPI ID", bill?.payment?.upiId || "-"],
+              ["Payment Time", formatDateTime(bill?.payment?.paymentDate || new Date())],
+            ])}
+          </table>
+          
+          <div style="margin-top:16px;">
+            <div style="font-weight:600;margin-bottom:8px;">Events Registered</div>
+            <ul style="margin:0;padding-left:18px;line-height:1.7;">
+              ${
+                registeredEvents.length
+                  ? registeredEvents.map((ev) => `<li>${escapeHtml(ev)}</li>`).join("")
+                  : "<li>-</li>"
+              }
+            </ul>
+          </div>
+
+          ${
+            billArtifacts?.qrPngBuffer
+              ? `
+          <div style="margin-top:20px;padding:16px;background:#f8fafc;border-radius:12px;border:1px solid #e2e8f0;text-align:center;">
+            <div style="font-weight:600;margin-bottom:12px;font-size:14px;color:#0f172a;">Venue Verification QR</div>
+            <img src="cid:${qrAttachmentCid}" alt="Registration QR Code" style="width:200px;height:200px;border:2px solid #cbd5e1;border-radius:8px;background:#ffffff;padding:6px;" />
+            <p style="margin:12px 0 0 0;font-size:12px;color:#6b7280;">This same QR is also included in the attached bill PDF.</p>
+          </div>
+          `
+              : ""
+          }
+
+          <p style="margin:16px 0 0 0;line-height:1.6;">Please carry the attached PDF bill for verification at the venue.</p>
+        `,
+        footerNote: `${CONFERENCE_TITLE} | Attached: official payment bill PDF. Please do not share your account credentials.`,
+      }),
+    };
+
+    await transporter.sendMail(mailOptions);
+    console.log("Payment confirmation email sent to:", participantEmail);
+    return true;
+  } catch (error) {
+    console.error("Payment Email Failed:", error.message);
+    return false;
+  }
+};
+
+const sendCartChangeEmail = async (userData, action, item) => {
+  const participantName = userData?.name || "Participant";
+  const actionText = action === "cart_add" ? "Added to Cart" : "Removed from Cart";
+  const eventName =
+    typeof item === "string"
+      ? item
+      : item?.name || item?.title || item?.eventName || item?.eventId || "Selected Event";
+  const mailOptions = {
+    from: process.env.EMAIL_USER,
+    to: userData?.email,
+    subject: `${actionText} | NEC Conference 2026`,
+    html: wrapEmail({
+      title: "Cart Update Notification",
+      intro: `Dear <strong>${escapeHtml(participantName)}</strong>, your conference cart has been updated.`,
+      content: `
+        <table style="width:100%;border-collapse:collapse;font-size:14px;margin:14px 0;">
+          ${makeKeyValueRows([
+            ["Participant Name", participantName],
+            ["Email", userData?.email || "-"],
+            ["Action", actionText],
+            ["Event", eventName],
+            ["Updated At", formatDateTime(new Date())],
+          ])}
+        </table>
+      `,
+    }),
+  };
+  try {
+    await transporter.sendMail(mailOptions);
+  } catch (err) {
+    console.error("Cart Change Email Failed:", err?.message || err);
+  }
+};
+
+const sendRegistrationReminderEmail = async (userData, registrationId, details = {}) => {
+  const participantName = userData?.name || "Participant";
+  const participantEmail = userData?.email || details?.email || "-";
+  const participantId = details?.participantId || userData?.participantId || userData?.userId || "-";
+  const amount = details?.amount ?? "-";
+  const events = normalizeEventNames(details?.events);
+  const mailOptions = {
+    from: process.env.EMAIL_USER,
+    to: participantEmail,
+    subject: "Payment Reminder | NEC Conference 2026",
+    html: wrapEmail({
+      title: "Pending Payment Reminder",
+      intro: `Dear <strong>${escapeHtml(participantName)}</strong>, your registration is pending because payment has not been completed.`,
+      content: `
+        <table style="width:100%;border-collapse:collapse;font-size:14px;margin:14px 0;">
+          ${makeKeyValueRows([
+            ["Registration ID", registrationId || "-"],
+            ["Participant ID", participantId],
+            ["Participant Name", participantName],
+            ["Email", participantEmail],
+            ["Payment Status", "Pending"],
+            ["Amount Due (INR)", amount],
+          ])}
+        </table>
+        <div style="margin-top:12px;">
+          <div style="font-weight:600;margin-bottom:8px;">Selected Events</div>
+          <ul style="margin:0;padding-left:18px;line-height:1.7;">
+            ${events.length ? events.map((ev) => `<li>${escapeHtml(ev)}</li>`).join("") : "<li>-</li>"}
+          </ul>
+        </div>
+        <p style="margin-top:14px;line-height:1.6;">Please complete payment at the earliest to confirm your participation.</p>
+      `,
+    }),
+  };
+  try {
+    await transporter.sendMail(mailOptions);
+    return true;
+  } catch (err) {
+    console.error("Registration Reminder Failed:", err?.message || err);
+    return false;
+  }
+};
+
+const sendFailedPaymentEmail = async (userData, details) => {
+  const participantName = userData?.name || "Participant";
+  const participantEmail = userData?.email || "-";
+  const orderId = details?.razorpayOrderId || "-";
+  const paymentId = details?.razorpayPaymentId || "-";
+  const reason = details?.reason || "Payment cancelled or failed";
+  const amount = details?.amount ?? "-";
+  const events = normalizeEventNames(details?.events);
+  const mailOptions = {
+    from: process.env.EMAIL_USER,
+    to: userData?.email,
+    subject: "Payment Failed | NEC Conference 2026",
+    html: wrapEmail({
+      title: "Payment Failure Notification",
+      intro: `Dear <strong>${escapeHtml(participantName)}</strong>, your payment attempt could not be completed.`,
+      content: `
+        <table style="width:100%;border-collapse:collapse;font-size:14px;margin:14px 0;">
+          ${makeKeyValueRows([
+            ["Participant Name", participantName],
+            ["Email", participantEmail],
+            ["Payment Status", "Failed"],
+            ["Amount (INR)", amount],
+            ["Order ID", orderId],
+            ["Payment ID", paymentId],
+            ["Reason", reason],
+            ["Time", formatDateTime(new Date())],
+          ])}
+        </table>
+        <div style="margin-top:12px;">
+          <div style="font-weight:600;margin-bottom:8px;">Selected Events</div>
+          <ul style="margin:0;padding-left:18px;line-height:1.7;">
+            ${events.length ? events.map((ev) => `<li>${escapeHtml(ev)}</li>`).join("") : "<li>-</li>"}
+          </ul>
+        </div>
+        <p style="margin-top:12px;">Please try again or contact support for assistance.</p>
+      `,
+    }),
+  };
+  try {
+    await transporter.sendMail(mailOptions);
+  } catch (err) {
+    console.error("Failed Payment Email Failed:", err?.message || err);
+  }
+};
+
+const sendAdminNotification = async (log) => {
+  const admin = process.env.ADMIN_EMAIL || process.env.EMAIL_USER;
+  if (!admin) return;
+  const mailOptions = {
+    from: process.env.EMAIL_USER,
+    to: admin,
+    subject: `NEC Action: ${log.action}`,
+    html: wrapEmail({
+      title: `Action Recorded: ${log.action}`,
+      intro: "A new tracked action has been recorded.",
+      content: `
+        <table style="width:100%;border-collapse:collapse;font-size:14px;margin:14px 0;">
+          ${makeKeyValueRows([
+            ["Action", log.action || "-"],
+            ["User", log.email || log.user || "unknown"],
+            ["Time", formatDateTime(log.createdAt || new Date())],
+          ])}
+        </table>
+        <pre style="background:#f3f4f6;padding:12px;border-radius:8px;border:1px solid #e5e7eb;overflow:auto;">${escapeHtml(
+          JSON.stringify(log.details || log.meta || {}, null, 2)
+        )}</pre>
+      `,
+    }),
+  };
+  try {
+    await transporter.sendMail(mailOptions);
+  } catch (err) {
+    console.error("Admin Notification Failed:", err?.message || err);
+  }
+};
+
+const sendEmail = async (to, subject, html, attachments = []) => {
+  if (!to) return;
+  const mailOptions = {
+    from: process.env.EMAIL_USER,
+    to,
+    subject,
+    html,
+    attachments,
+  };
+  try {
+    await transporter.sendMail(mailOptions);
+  } catch (err) {
+    console.error("Generic sendEmail failed:", err?.message || err);
+  }
+};
+
+module.exports = {
+  sendWelcomeEmail,
+  sendLoginAlert,
+  sendPasswordResetEmail,
+  sendEventBookConfirmationEmail,
+  sendCartChangeEmail,
+  sendRegistrationReminderEmail,
+  sendFailedPaymentEmail,
+  sendAdminNotification,
+  sendEmail,
+};
