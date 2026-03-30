@@ -10,11 +10,16 @@ const {
   sendRegistrationReminderEmail,
   sendPasswordResetEmail,
 } = require('../config/email');
+const {
+  findConfiguredAdminAccount,
+  isAdminUser,
+  normalizeAdminEmail,
+} = require('../service/adminAccountService');
 
 const secret = process.env.JWT_SECRET || 'NEC_CONFERENCE_SECRET_KEY_2025';
 const passwordResetExpiry = process.env.PASSWORD_RESET_TOKEN_TTL || '30m';
 const defaultFrontendAppUrl =
-  process.env.FRONTEND_APP_URL || 'https://nec.edu.in/necconference2k26';
+  process.env.FRONTEND_APP_URL || 'http://localhost:5173';
 
 const buildPasswordResetSecret = (user) => `${secret}:${user.password}`;
 
@@ -72,6 +77,62 @@ const resolveUserFromPasswordResetToken = async (token) => {
   }
 };
 
+const syncConfiguredAdminLogin = async ({ email, password, existingUser = null }) => {
+  const normalizedEmail = normalizeAdminEmail(email);
+  const configuredAdmin = findConfiguredAdminAccount(normalizedEmail, password);
+
+  if (!configuredAdmin) {
+    return null;
+  }
+
+  let adminUser = existingUser;
+  if (!adminUser) {
+    adminUser = await User.findOne({ where: { email: normalizedEmail } });
+  }
+
+  const storedPasswordMatches =
+    adminUser?.password ? await bcrypt.compare(password, adminUser.password) : false;
+
+  if (!adminUser) {
+    const hashed = await bcrypt.hash(password, 12);
+    adminUser = await User.create({
+      name: configuredAdmin.name || 'Administrator',
+      email: normalizedEmail,
+      password: hashed,
+      college: 'NEC',
+      department: 'Admin',
+      phone: '0000000000',
+      year: 'NA',
+      isAdmin: true,
+      role: 'admin',
+      lastLogin: new Date(),
+      loginCount: 1,
+    });
+
+    return adminUser;
+  }
+
+  const updates = {
+    isAdmin: true,
+    role: 'admin',
+    lastLogin: new Date(),
+  };
+
+  if (configuredAdmin?.name && !adminUser.name) {
+    updates.name = configuredAdmin.name;
+  }
+
+  if (!storedPasswordMatches) {
+    updates.password = await bcrypt.hash(password, 12);
+  }
+
+  await adminUser.update(updates);
+  await adminUser.increment('loginCount');
+  await adminUser.reload();
+
+  return adminUser;
+};
+
 exports.signup = async (req, res) => {
   const { name, email, password, college, department, phone, year, role } = req.body;
 
@@ -105,16 +166,38 @@ exports.signup = async (req, res) => {
 };
 
 exports.login = async (req, res) => {
-  const { email, password } = req.body;
+  const email = String(req.body?.email || '').trim();
+  const password = String(req.body?.password || '');
   try {
-    const existingUser = await User.findOne({ where: { email } });
+    let existingUser = await User.findOne({ where: { email } });
+
+    if (!existingUser) {
+      existingUser = await syncConfiguredAdminLogin({ email, password });
+    }
+
     if (!existingUser) return res.status(404).json({ message: 'User not found' });
 
-    const isPasswordCorrect = await bcrypt.compare(password, existingUser.password);
+    let isPasswordCorrect = await bcrypt.compare(password, existingUser.password);
+    if (!isPasswordCorrect && isAdminUser(existingUser)) {
+      const syncedAdminUser = await syncConfiguredAdminLogin({
+        email: existingUser.email || email,
+        password,
+        existingUser,
+      });
+
+      if (syncedAdminUser) {
+        existingUser = syncedAdminUser;
+        isPasswordCorrect = true;
+      }
+    }
+
     if (!isPasswordCorrect) return res.status(400).json({ message: 'Invalid credentials' });
 
-    await existingUser.update({ lastLogin: new Date() });
-    await existingUser.increment('loginCount');
+    if (!isAdminUser(existingUser)) {
+      await existingUser.update({ lastLogin: new Date() });
+      await existingUser.increment('loginCount');
+      await existingUser.reload();
+    }
 
     const token = jwt.sign({ email: existingUser.email, id: existingUser.id }, secret, {
       expiresIn: '1h',
@@ -325,38 +408,37 @@ exports.logout = async (req, res) => {
 };
 
 exports.adminLogin = async (req, res) => {
-  const { email, password } = req.body;
+  const email = normalizeAdminEmail(req.body?.email);
+  const password = String(req.body?.password || '');
   try {
-    const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'admin@gmail.com';
-    const ADMIN_PASS = process.env.ADMIN_PASS || 'necadmin123';
-
-    if (email !== ADMIN_EMAIL || password !== ADMIN_PASS) {
-      return res.status(401).json({ message: 'Invalid admin credentials' });
+    if (!email || !password) {
+      return res.status(400).json({ message: 'Email and password are required' });
     }
 
     let adminUser = await User.findOne({ where: { email } });
-    if (!adminUser) {
-      const hashed = await bcrypt.hash(ADMIN_PASS, 12);
-      adminUser = await User.create({
-        name: 'Administrator',
-        email: ADMIN_EMAIL,
-        password: hashed,
-        college: 'NEC',
-        department: 'Admin',
-        phone: '0000000000',
-        year: 'NA',
-        isAdmin: true,
-        role: 'admin',
-        lastLogin: new Date(),
-        loginCount: 1,
+    const storedPasswordMatches =
+      adminUser?.password ? await bcrypt.compare(password, adminUser.password) : false;
+    const storedAdminMatches = isAdminUser(adminUser) && storedPasswordMatches;
+    const configuredAdmin = findConfiguredAdminAccount(email, password);
+
+    if (!configuredAdmin && !storedAdminMatches) {
+      return res.status(401).json({ message: 'Invalid admin credentials' });
+    }
+
+    if (configuredAdmin) {
+      adminUser = await syncConfiguredAdminLogin({
+        email,
+        password,
+        existingUser: adminUser,
       });
-    } else {
+    } else if (adminUser) {
       await adminUser.update({
         isAdmin: true,
         role: 'admin',
         lastLogin: new Date(),
       });
       await adminUser.increment('loginCount');
+      await adminUser.reload();
     }
 
     const token = jwt.sign({ email: adminUser.email, id: adminUser.id }, secret, {

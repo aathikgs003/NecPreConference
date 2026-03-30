@@ -7,6 +7,7 @@ jest.mock('../model/paymentModel', () => ({
     createPayment: jest.fn(),
     getPaymentByOrderId: jest.fn(),
     updatePaymentStatusIfCurrent: jest.fn(),
+    updatePaymentStatusIfCurrentIn: jest.fn(),
   },
 }));
 
@@ -21,12 +22,21 @@ jest.mock('../model/Registration', () => ({
 
 jest.mock('../config/email', () => ({
   sendFailedPaymentEmail: jest.fn().mockResolvedValue(true),
-  sendEventBookConfirmationEmail: jest.fn().mockResolvedValue(true),
+}));
+
+jest.mock('../service/paidRegistrationConfirmationService', () => ({
+  sendPaidRegistrationConfirmation: jest.fn().mockResolvedValue({ sent: true, skipped: false }),
+}));
+
+jest.mock('../service/backgroundTaskService', () => ({
+  runInBackground: jest.fn((label, task) => Promise.resolve().then(task)),
 }));
 
 jest.mock('../service/razorpayService', () => ({
   createOrder: jest.fn(),
+  fetchPaymentFromRazorpay: jest.fn(),
   verifyPaymentSignature: jest.fn(),
+  verifyWebhookSignature: jest.fn(),
 }));
 
 jest.mock('../service/adminDashboardService', () => ({
@@ -38,14 +48,15 @@ const { paymentModel } = require('../model/paymentModel');
 const User = require('../model/User');
 const Registration = require('../model/Registration');
 const {
-  sendEventBookConfirmationEmail,
-} = require('../config/email');
+  sendPaidRegistrationConfirmation,
+} = require('../service/paidRegistrationConfirmationService');
 const razorpayService = require('../service/razorpayService');
 
 const app = express();
 app.use(express.json());
 app.post('/payment/create-order', paymentController.createOrder);
 app.post('/payment/verify', paymentController.verify);
+app.post('/payment/reconcile', paymentController.reconcile);
 
 describe('paymentController', () => {
   beforeEach(() => {
@@ -122,7 +133,7 @@ describe('paymentController', () => {
     expect(res.body.verified).toBe(false);
   });
 
-  test('POST /payment/verify sends confirmation email with user, event, and payment details after paid status', async () => {
+  test('POST /payment/verify dispatches the paid confirmation email flow after paid status', async () => {
     const registrationRow = {
       id: 'reg-200',
       selectedEvents: ['AI Workshop'],
@@ -132,19 +143,31 @@ describe('paymentController', () => {
     };
 
     razorpayService.verifyPaymentSignature.mockReturnValue({ valid: true });
-    paymentModel.updatePaymentStatusIfCurrent.mockImplementation(
-      (orderId, nextStatus, currentStatus, paymentId, transactionId, cb) =>
+    paymentModel.updatePaymentStatusIfCurrentIn.mockImplementation(
+      (orderId, nextStatus, currentStatuses, paymentId, transactionId, cb) =>
         cb(null, { affectedRows: 1 })
     );
-    paymentModel.getPaymentByOrderId.mockImplementation((orderId, cb) =>
-      cb(null, {
-        userId: 'alice@example.com',
-        events: JSON.stringify(['AI Workshop']),
-        amount: 300,
-        currency: 'INR',
-        updatedAt: '2026-03-18T10:00:00.000Z',
-      })
-    );
+    paymentModel.getPaymentByOrderId
+      .mockImplementationOnce((orderId, cb) =>
+        cb(null, {
+          userId: 'alice@example.com',
+          events: JSON.stringify(['AI Workshop']),
+          amount: 300,
+          currency: 'INR',
+          status: 'Pending',
+          updatedAt: '2026-03-18T10:00:00.000Z',
+        })
+      )
+      .mockImplementationOnce((orderId, cb) =>
+        cb(null, {
+          userId: 'alice@example.com',
+          events: JSON.stringify(['AI Workshop']),
+          amount: 300,
+          currency: 'INR',
+          status: 'Paid',
+          updatedAt: '2026-03-18T10:00:00.000Z',
+        })
+      );
     User.findOne.mockResolvedValue({
       id: 'user-1',
       name: 'Alice',
@@ -169,36 +192,98 @@ describe('paymentController', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.verified).toBe(true);
-    expect(paymentModel.updatePaymentStatusIfCurrent).toHaveBeenCalledWith(
+    expect(paymentModel.updatePaymentStatusIfCurrentIn).toHaveBeenCalledWith(
       'order_paid',
       'Paid',
-      'Pending',
+      ['Pending', 'Failed'],
       'pay_paid',
       'pay_paid',
       expect.any(Function)
     );
-    expect(sendEventBookConfirmationEmail).toHaveBeenCalledWith(
+    expect(sendPaidRegistrationConfirmation).toHaveBeenCalledWith(
       expect.objectContaining({
-        name: 'Alice',
+        registration: registrationRow,
+        user: expect.objectContaining({
+          name: 'Alice',
+          email: 'alice@example.com',
+          participantId: 'PID1001',
+        }),
         email: 'alice@example.com',
-        participantId: 'PID1001',
-        phone: '9876543210',
-        department: 'CSE',
-        year: 'IV',
-        college: 'NEC',
-        role: 'student',
-        events: ['AI Workshop'],
-      }),
-      'pay_paid',
-      300,
-      expect.objectContaining({
-        registrationId: 'reg-200',
         orderId: 'order_paid',
         paymentId: 'pay_paid',
-        upiId: 'alice@upi',
+        transactionId: 'pay_paid',
+        amount: 300,
         currency: 'INR',
-        paymentStatus: 'Paid',
+        upiId: 'alice@upi',
+        events: ['AI Workshop'],
       })
+    );
+  });
+
+  test('POST /payment/reconcile recovers a captured Razorpay payment as paid', async () => {
+    paymentModel.getPaymentByOrderId
+      .mockImplementationOnce((orderId, cb) =>
+        cb(null, {
+          userId: 'alice@example.com',
+          events: JSON.stringify(['AI Workshop']),
+          amount: 300,
+          currency: 'INR',
+          status: 'Pending',
+          updatedAt: '2026-03-18T10:00:00.000Z',
+        })
+      )
+      .mockImplementationOnce((orderId, cb) =>
+        cb(null, {
+          userId: 'alice@example.com',
+          events: JSON.stringify(['AI Workshop']),
+          amount: 300,
+          currency: 'INR',
+          status: 'Pending',
+          updatedAt: '2026-03-18T10:00:00.000Z',
+        })
+      )
+      .mockImplementationOnce((orderId, cb) =>
+        cb(null, {
+          userId: 'alice@example.com',
+          events: JSON.stringify(['AI Workshop']),
+          amount: 300,
+          currency: 'INR',
+          status: 'Paid',
+          updatedAt: '2026-03-18T10:00:00.000Z',
+        })
+      );
+    paymentModel.updatePaymentStatusIfCurrentIn.mockImplementation(
+      (orderId, nextStatus, currentStatuses, paymentId, transactionId, cb) =>
+        cb(null, { affectedRows: 1 })
+    );
+    razorpayService.fetchPaymentFromRazorpay.mockResolvedValue({
+      success: true,
+      payment: {
+        id: 'pay_reconcile',
+        order_id: 'order_reconcile',
+        status: 'captured',
+        amount: 30000,
+        currency: 'INR',
+      },
+    });
+
+    const res = await request(app)
+      .post('/payment/reconcile')
+      .send({
+        razorpayOrderId: 'order_reconcile',
+        razorpayPaymentId: 'pay_reconcile',
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body.reconciled).toBe(true);
+    expect(res.body.status).toBe('Paid');
+    expect(paymentModel.updatePaymentStatusIfCurrentIn).toHaveBeenCalledWith(
+      'order_reconcile',
+      'Paid',
+      ['Pending', 'Failed'],
+      'pay_reconcile',
+      'pay_reconcile',
+      expect.any(Function)
     );
   });
 });

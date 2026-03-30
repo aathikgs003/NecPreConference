@@ -19,7 +19,7 @@ import {
 import { useConference } from "../context/ConferenceContext";
 import { downloadBillPdf } from "../utils/billPdf";
 
-const PROFILE_API = "https://nec.edu.in/preconf/user/profile";
+const PROFILE_API = `${import.meta.env.VITE_API_BASE_URL}/user/profile`;
 
 const formatCurrency = (amount) =>
   new Intl.NumberFormat("en-IN", {
@@ -109,6 +109,8 @@ const attendanceRows = (attendance = {}) => [
   { label: "Day 3", value: attendance?.day3 },
 ];
 
+const getBillKey = (item) => `${item?.id || "bill"}-${item?.sequence || "0"}`;
+
 const Profile = () => {
   const { user } = useConference();
   const navigate = useNavigate();
@@ -119,6 +121,12 @@ const Profile = () => {
   const [profile, setProfile] = useState(null);
   const [summary, setSummary] = useState(null);
   const [history, setHistory] = useState([]);
+  const latestHistoryItem = history[0] || null;
+  const latestBillItem = history.find((item) => item.billEligible) || null;
+  const featuredBillItem = latestBillItem || latestHistoryItem;
+  const featuredBillKey = featuredBillItem ? getBillKey(featuredBillItem) : "";
+  const isFeaturedBillDownloading =
+    featuredBillKey && downloadingBillKey === featuredBillKey;
 
   useEffect(() => {
     if (!user?.email) {
@@ -164,7 +172,7 @@ const Profile = () => {
   }, [navigate, user?.email, user?.id, user?._id]);
 
   const handleBillDownload = async (item) => {
-    const key = `${item?.id || "bill"}-${item?.sequence || "0"}`;
+    const key = getBillKey(item);
 
     try {
       setDownloadError("");
@@ -311,41 +319,129 @@ const Profile = () => {
                 </div>
               </motion.div>
 
-              <motion.div
-                initial={{ opacity: 0, y: 18 }}
-                animate={{ opacity: 1, y: 0 }}
-                className="rounded-[30px] border border-white/10 bg-slate-950/80 p-7"
-              >
-                <div className="mb-6 flex items-center gap-3">
-                  <div className="rounded-2xl border border-pink-400/20 bg-pink-400/10 p-3">
-                    <CircleCheckBig className="h-5 w-5 text-pink-300" />
+              <div className="space-y-6">
+                <motion.div
+                  initial={{ opacity: 0, y: 18 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="rounded-[30px] border border-white/10 bg-slate-950/80 p-7"
+                >
+                  <div className="mb-6 flex items-center gap-3">
+                    <div className="rounded-2xl border border-emerald-400/20 bg-emerald-400/10 p-3">
+                      <ReceiptText className="h-5 w-5 text-emerald-300" />
+                    </div>
+                    <div>
+                      <h2 className="font-['Orbitron'] text-xl text-white">Payment Bill</h2>
+                      <p className="text-sm text-slate-400">
+                        Bill download is enabled here when a payment record is marked paid.
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <h2 className="font-['Orbitron'] text-xl text-white">Attendance</h2>
-                    <p className="text-sm text-slate-400">This stays visible after login and logout.</p>
-                  </div>
-                </div>
 
-                <div className="space-y-3">
-                  {attendanceRows(profile?.attendance).map((row) => (
-                    <div
-                      key={row.label}
-                      className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/5 px-4 py-3"
-                    >
-                      <span className="text-sm text-slate-300">{row.label}</span>
-                      <span
-                        className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                          row.value
-                            ? "bg-emerald-500/15 text-emerald-300"
-                            : "bg-slate-700/50 text-slate-300"
+                  {featuredBillItem ? (
+                    <>
+                      <div className="mb-4 flex flex-wrap items-center gap-3">
+                        <span
+                          className={`rounded-full border px-3 py-1 text-xs font-semibold uppercase tracking-[0.25em] ${statusBadgeClass(
+                            featuredBillItem.status
+                          )}`}
+                        >
+                          {featuredBillItem.status}
+                        </span>
+                        <span className="text-sm text-slate-400">
+                          {formatDateTime(
+                            featuredBillItem.paymentDate ||
+                              featuredBillItem.updatedAt ||
+                              featuredBillItem.createdAt
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
+                          <div className="text-xs uppercase tracking-[0.2em] text-slate-500">
+                            Amount
+                          </div>
+                          <div className="mt-2 text-lg font-semibold text-white">
+                            {formatCurrency(featuredBillItem.amount)}
+                          </div>
+                        </div>
+                        <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
+                          <div className="text-xs uppercase tracking-[0.2em] text-slate-500">
+                            Transaction ID
+                          </div>
+                          <div className="mt-2 break-all text-sm text-white">
+                            {featuredBillItem.transactionId || featuredBillItem.paymentId || "-"}
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleBillDownload(featuredBillItem)}
+                        disabled={!featuredBillItem.billEligible || isFeaturedBillDownloading}
+                        className={`mt-5 inline-flex w-full items-center justify-center gap-2 rounded-2xl px-5 py-3 text-sm font-semibold transition ${
+                          featuredBillItem.billEligible && !isFeaturedBillDownloading
+                            ? "border border-emerald-400/30 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                            : "cursor-not-allowed border border-slate-700 bg-slate-900/80 text-slate-500"
                         }`}
                       >
-                        {row.value ? "Present" : "Not Marked"}
-                      </span>
+                        <Download className="h-4 w-4" />
+                        {isFeaturedBillDownloading
+                          ? "Preparing Bill..."
+                          : featuredBillItem.billEligible
+                            ? "Download Latest Bill"
+                            : "Bill Available After Payment"}
+                      </button>
+
+                      <p className="mt-3 text-sm text-slate-400">
+                        {featuredBillItem.billEligible
+                          ? "The PDF includes the participant and payment details shown in your profile."
+                          : "Once this payment status becomes Paid, the bill download option will be enabled here."}
+                      </p>
+                    </>
+                  ) : (
+                    <div className="rounded-2xl border border-dashed border-white/10 bg-white/5 p-5 text-sm text-slate-400">
+                      No payment details are available in your profile yet.
                     </div>
-                  ))}
-                </div>
-              </motion.div>
+                  )}
+                </motion.div>
+
+                <motion.div
+                  initial={{ opacity: 0, y: 18 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="rounded-[30px] border border-white/10 bg-slate-950/80 p-7"
+                >
+                  <div className="mb-6 flex items-center gap-3">
+                    <div className="rounded-2xl border border-pink-400/20 bg-pink-400/10 p-3">
+                      <CircleCheckBig className="h-5 w-5 text-pink-300" />
+                    </div>
+                    <div>
+                      <h2 className="font-['Orbitron'] text-xl text-white">Attendance</h2>
+                      <p className="text-sm text-slate-400">This stays visible after login and logout.</p>
+                    </div>
+                  </div>
+
+                  <div className="space-y-3">
+                    {attendanceRows(profile?.attendance).map((row) => (
+                      <div
+                        key={row.label}
+                        className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/5 px-4 py-3"
+                      >
+                        <span className="text-sm text-slate-300">{row.label}</span>
+                        <span
+                          className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                            row.value
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : "bg-slate-700/50 text-slate-300"
+                          }`}
+                        >
+                          {row.value ? "Present" : "Not Marked"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </motion.div>
+              </div>
             </section>
 
             <section className="rounded-[32px] border border-white/10 bg-slate-950/80 p-7">
@@ -368,7 +464,7 @@ const Profile = () => {
               ) : (
                 <div className="space-y-5">
                   {history.map((item) => {
-                    const billKey = `${item.id}-${item.sequence}`;
+                    const billKey = getBillKey(item);
                     const isDownloading = downloadingBillKey === billKey;
 
                     return (

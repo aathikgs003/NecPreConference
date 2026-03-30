@@ -3,6 +3,7 @@ const User = require('../model/User');
 const { paymentModel } = require('../model/paymentModel');
 const { Op } = require('sequelize');
 const { invalidateDashboardSnapshotCache } = require('../service/adminDashboardService');
+const { sendPaidRegistrationConfirmation } = require('../service/paidRegistrationConfirmationService');
 
 const normalizeEvents = (events) => {
   if (!Array.isArray(events)) return [];
@@ -35,7 +36,22 @@ exports.registerUser = async (req, res) => {
   try {
     console.log("[Registration] Register request received with data:", req.body);
     
-    const { userId, id, email, name, transactionId, amount, paymentStatus, paperId, paymentDate, events } = req.body;
+    const {
+      userId,
+      id,
+      email,
+      name,
+      transactionId,
+      amount,
+      paymentStatus,
+      paperId,
+      paymentDate,
+      events,
+      razorpayOrderId,
+      razorpayPaymentId,
+      currency,
+      upiId,
+    } = req.body;
     const selectedEventNames = normalizeEvents(events);
     const isPaid = toPaidFlag(paymentStatus);
     const normalizedPaymentStatus = normalizePaymentStatus(paymentStatus);
@@ -101,8 +117,20 @@ exports.registerUser = async (req, res) => {
           registration.payment = {
             ...registration.payment,
             paymentStatus: "Paid",
-            transactionId: resolvedTransactionId || registration.payment?.transactionId || null,
+            currency: currency || registration.payment?.currency || "INR",
+            orderId: razorpayOrderId || registration.payment?.orderId || null,
+            paymentId:
+              razorpayPaymentId ||
+              registration.payment?.paymentId ||
+              resolvedTransactionId ||
+              null,
+            transactionId:
+              resolvedTransactionId ||
+              registration.payment?.transactionId ||
+              razorpayPaymentId ||
+              null,
             amount: amount || registration.payment?.amount || 0,
+            upiId: upiId || registration.payment?.upiId || null,
             date: paymentDate || new Date(),
           };
           registration.activityLog = [
@@ -119,8 +147,12 @@ exports.registerUser = async (req, res) => {
             status: "Paid",
             payment: {
               paymentStatus: "Paid",
-              transactionId: resolvedTransactionId,
+              currency: currency || "INR",
+              orderId: razorpayOrderId || null,
+              paymentId: razorpayPaymentId || resolvedTransactionId || null,
+              transactionId: resolvedTransactionId || razorpayPaymentId || null,
               amount: amount || 0,
+              upiId: upiId || null,
               date: paymentDate || new Date(),
             },
             activityLog: [
@@ -139,8 +171,12 @@ exports.registerUser = async (req, res) => {
           status: normalizedPaymentStatus,
           payment: {
             paymentStatus: normalizedPaymentStatus,
-            transactionId: resolvedTransactionId,
+            currency: currency || "INR",
+            orderId: razorpayOrderId || null,
+            paymentId: razorpayPaymentId || resolvedTransactionId || null,
+            transactionId: resolvedTransactionId || razorpayPaymentId || null,
             amount: amount || 0,
+            upiId: upiId || null,
             date: paymentDate || new Date(),
           },
           activityLog: [
@@ -166,8 +202,20 @@ exports.registerUser = async (req, res) => {
         registration.payment = {
           ...registration.payment,
           paymentStatus: normalizedPaymentStatus,
-          transactionId: resolvedTransactionId || registration.payment?.transactionId || null,
+          currency: currency || registration.payment?.currency || "INR",
+          orderId: razorpayOrderId || registration.payment?.orderId || null,
+          paymentId:
+            razorpayPaymentId ||
+            registration.payment?.paymentId ||
+            resolvedTransactionId ||
+            null,
+          transactionId:
+            resolvedTransactionId ||
+            registration.payment?.transactionId ||
+            razorpayPaymentId ||
+            null,
           amount: amount || registration.payment?.amount || 0,
+          upiId: upiId || registration.payment?.upiId || null,
           date: paymentDate || new Date(),
         };
         registration.activityLog = [
@@ -196,12 +244,58 @@ exports.registerUser = async (req, res) => {
         await targetUser.update({ registeredEvents: merged });
       }
 
+      let confirmationEmailSent = false;
+      if (isPaid) {
+        try {
+          const emailResult = await sendPaidRegistrationConfirmation({
+            registration,
+            user: targetUser,
+            email,
+            userData: {
+              ...req.body,
+              name: name || targetUser?.name || "Participant",
+              email,
+              participantId: targetUser?.participantId || resolvedUserId || "-",
+              phone: targetUser?.phone || req.body?.phone || "-",
+              department: targetUser?.department || req.body?.department || "-",
+              year: targetUser?.year || req.body?.year || "-",
+              college: targetUser?.college || req.body?.college || "-",
+              role: targetUser?.role || req.body?.role || "Participant",
+              events: selectedEventNames,
+            },
+            orderId: razorpayOrderId || registration?.payment?.orderId || null,
+            paymentId:
+              razorpayPaymentId ||
+              registration?.payment?.paymentId ||
+              resolvedTransactionId ||
+              null,
+            transactionId:
+              resolvedTransactionId ||
+              registration?.payment?.transactionId ||
+              razorpayPaymentId ||
+              null,
+            amount: amount || registration?.payment?.amount || 0,
+            currency: currency || registration?.payment?.currency || "INR",
+            paymentDate: paymentDate || registration?.payment?.date || new Date(),
+            upiId: upiId || registration?.payment?.upiId || null,
+            events: selectedEventNames,
+          });
+          confirmationEmailSent = !!emailResult?.sent;
+        } catch (emailError) {
+          console.warn(
+            "[Registration] Non-fatal warning: failed to send paid confirmation email:",
+            emailError?.message || emailError
+          );
+        }
+      }
+
       console.log("[Registration] Registration saved successfully:", registration.id);
 
       res.status(200).json({ 
         success: true,
         message: "Registration confirmed", 
-        registrationId: registration.id 
+        registrationId: registration.id,
+        confirmationEmailSent
       });
 
   } catch (innerError) {

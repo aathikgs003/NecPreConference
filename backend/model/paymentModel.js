@@ -38,7 +38,16 @@ const paymentModel = {
   },
 
   createPayment: (paymentData, callback) => {
-    const { userId, events, amount, currency, razorpayOrderId, status, transactionId } = paymentData;
+    const {
+      userId,
+      events,
+      amount,
+      currency,
+      razorpayOrderId,
+      razorpayPaymentId,
+      status,
+      transactionId,
+    } = paymentData;
     const eventNames = sanitizeEventNames(events);
     const query = `
       INSERT INTO payments (userId, events, amount, currency, razorpayOrderId, razorpayPaymentId, status, transactionId, createdAt)
@@ -52,7 +61,7 @@ const paymentModel = {
         amount,
         currency || 'INR',
         razorpayOrderId || null,
-        null,
+        razorpayPaymentId || null,
         status || 'Pending',
         transactionId || null
       ],
@@ -112,6 +121,51 @@ const paymentModel = {
       (err, result) => {
         if (err) {
           console.error("Error conditionally updating payment status:", err);
+          return cb(err, null);
+        }
+        return cb(null, result);
+      }
+    );
+  },
+
+  updatePaymentStatusIfCurrentIn: (
+    razorpayOrderId,
+    nextStatus,
+    currentStatuses,
+    razorpayPaymentId,
+    transactionId,
+    callback
+  ) => {
+    const cb = typeof callback === "function" ? callback : () => {};
+    const normalizedStatuses = Array.isArray(currentStatuses)
+      ? currentStatuses.filter(Boolean)
+      : [currentStatuses].filter(Boolean);
+
+    if (!normalizedStatuses.length) {
+      return cb(new Error("currentStatuses required"), null);
+    }
+
+    const placeholders = normalizedStatuses.map(() => "?").join(", ");
+    const query = `
+      UPDATE payments
+      SET status = ?,
+          razorpayPaymentId = ?,
+          transactionId = ?,
+          updatedAt = NOW()
+      WHERE razorpayOrderId = ? AND status IN (${placeholders})
+    `;
+    db.query(
+      query,
+      [
+        nextStatus,
+        razorpayPaymentId || null,
+        transactionId || null,
+        razorpayOrderId,
+        ...normalizedStatuses,
+      ],
+      (err, result) => {
+        if (err) {
+          console.error("Error conditionally updating payment status in set:", err);
           return cb(err, null);
         }
         return cb(null, result);
@@ -199,7 +253,6 @@ const paymentModel = {
         updatedAt
       FROM payments
       WHERE amount > 0
-      ORDER BY updatedAt DESC, createdAt DESC
     `;
     db.query(query, (err, result) => {
       if (err) {

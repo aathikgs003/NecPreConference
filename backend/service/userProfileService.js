@@ -116,6 +116,9 @@ const pickPreferredStatus = (left, right) => {
   return leftScore >= rightScore ? leftStatus : rightStatus;
 };
 
+const resolveHistoryStatus = (...values) =>
+  values.reduce((bestStatus, value) => pickPreferredStatus(bestStatus, value), "Pending");
+
 const getHistoryScore = (item) => {
   const statusScore = HISTORY_STATUS_ORDER[canonicalPaymentStatus(item?.status)] || 0;
   const amountScore = normalizeAmount(item?.amount) > 0 ? 1 : 0;
@@ -211,8 +214,7 @@ const buildRegistrationHistoryItem = (registration, email) => {
     ? registration.payment
     : {};
   const amount = normalizeAmount(payment.amount);
-  const rawStatus = canonicalPaymentStatus(payment.paymentStatus || registration?.status);
-  const status = amount > 0 ? rawStatus : rawStatus === "Paid" ? "Pending" : rawStatus;
+  const status = resolveHistoryStatus(payment.paymentStatus, registration?.status);
   const events = normalizeSelectedEvents(registration?.selectedEvents);
 
   if (events.length === 0 && amount <= 0 && status === "Pending") {
@@ -235,13 +237,13 @@ const buildRegistrationHistoryItem = (registration, email) => {
     createdAt: registration?.registeredOn || registration?.createdAt || null,
     updatedAt: registration?.updatedAt || payment.date || registration?.createdAt || null,
     paymentDate: payment.date || registration?.updatedAt || registration?.createdAt || null,
-    billEligible: status === "Paid" && amount > 0,
+    billEligible: status === "Paid",
   };
 };
 
 const buildPaymentHistoryItem = (payment, email) => {
   const amount = normalizeAmount(payment?.amount);
-  const status = amount > 0 ? canonicalPaymentStatus(payment?.status) : "Pending";
+  const status = canonicalPaymentStatus(payment?.status);
   const events = normalizeSelectedEvents(payment?.events);
 
   if (events.length === 0 && amount <= 0 && status === "Pending") {
@@ -264,7 +266,7 @@ const buildPaymentHistoryItem = (payment, email) => {
     createdAt: payment?.createdAt || null,
     updatedAt: payment?.updatedAt || payment?.createdAt || null,
     paymentDate: payment?.updatedAt || payment?.createdAt || null,
-    billEligible: status === "Paid" && amount > 0,
+    billEligible: status === "Paid",
   };
 };
 
@@ -333,13 +335,13 @@ const buildUserProfileSnapshot = async ({ userId, email }) => {
   const history = Array.from(historyById.values())
     .map((item) => {
       const amount = normalizeAmount(item.amount);
-      const status = amount > 0 ? canonicalPaymentStatus(item.status) : "Pending";
+      const status = canonicalPaymentStatus(item.status);
       return {
         ...item,
         amount,
         currency: normalizeCurrency(item.currency),
         status,
-        billEligible: status === "Paid" && amount > 0,
+        billEligible: status === "Paid",
         events: normalizeSelectedEvents(item.events),
         attendance: normalizeAttendance(item.attendance),
       };
@@ -369,15 +371,9 @@ const buildUserProfileSnapshot = async ({ userId, email }) => {
     ])
   );
 
-  const paidHistory = history.filter(
-    (item) => item.status === "Paid" && normalizeAmount(item.amount) > 0
-  );
-  const pendingHistory = history.filter(
-    (item) => item.status === "Pending" && normalizeAmount(item.amount) > 0
-  );
-  const failedHistory = history.filter(
-    (item) => item.status === "Failed" && normalizeAmount(item.amount) > 0
-  );
+  const paidHistory = history.filter((item) => item.status === "Paid");
+  const pendingHistory = history.filter((item) => item.status === "Pending");
+  const failedHistory = history.filter((item) => item.status === "Failed");
 
   return {
     profile: {

@@ -242,4 +242,64 @@ describe("userProfileService", () => {
       },
     });
   });
+
+  test("keeps manually corrected paid registrations bill-eligible even when amount details are missing", async () => {
+    User.findByPk.mockResolvedValue({
+      id: "user-3",
+      name: "Manual Fix User",
+      email: "manual.fix@example.com",
+      participantId: "PID000003",
+      phone: "9000000000",
+      college: "NEC",
+      department: "ECE",
+      role: "student",
+      accountStatus: "active",
+      lastLogin: "2026-03-24T12:00:00.000Z",
+    });
+
+    Registration.findAll.mockResolvedValue([
+      {
+        id: "reg-manual-paid",
+        userId: "user-3",
+        contactEmail: "manual.fix@example.com",
+        selectedEvents: ["Power Electronics Workshop"],
+        status: "Paid",
+        payment: {
+          paymentStatus: "Pending",
+          amount: 0,
+        },
+        attendance: { day1: true },
+        registeredOn: "2026-03-24T11:00:00.000Z",
+        updatedAt: "2026-03-24T12:05:00.000Z",
+      },
+    ]);
+
+    paymentModel.getPaymentsByUserId.mockImplementation((email, callback) => {
+      callback(null, []);
+    });
+
+    const snapshot = await buildUserProfileSnapshot({
+      userId: "user-3",
+      email: "manual.fix@example.com",
+    });
+
+    expect(snapshot.summary).toMatchObject({
+      totalHistory: 1,
+      paidHistory: 1,
+      pendingHistory: 0,
+      failedHistory: 0,
+      totalSpent: 0,
+    });
+    expect(snapshot.history[0]).toMatchObject({
+      status: "Paid",
+      amount: 0,
+      billEligible: true,
+      events: ["Power Electronics Workshop"],
+      attendance: {
+        day1: true,
+        day2: false,
+        day3: false,
+      },
+    });
+  });
 });

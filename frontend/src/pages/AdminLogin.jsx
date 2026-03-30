@@ -4,6 +4,33 @@ import axios from 'axios';
 import { Shield, Lock, ArrowRight, ArrowLeft, Mail } from 'lucide-react';
 import { useConference } from '../context/ConferenceContext';
 
+const PRIMARY_ADMIN_EMAIL = 'admin@gmail.com';
+const ADMIN_EMAILS = new Set([
+  PRIMARY_ADMIN_EMAIL,
+  'admincse@gmail.com',
+  'adminece@gmail.com',
+  'admineee@gmail.com',
+  'adminmech@gmail.com',
+  'adminit@gmail.com',
+  'adminaids@gmail.com',
+  'admincivil@gmail.com',
+  'adminsh@gmail.com',
+]);
+
+const normalizeAdminEmail = (email) => String(email || '').trim().toLowerCase();
+const resolveAdminLoginPayload = (formData) => {
+  const normalizedEmail = normalizeAdminEmail(formData?.email);
+
+  if (!ADMIN_EMAILS.has(normalizedEmail)) {
+    return { ...formData, email: normalizedEmail };
+  }
+
+  return {
+    ...formData,
+    email: PRIMARY_ADMIN_EMAIL,
+  };
+};
+
 const AdminLogin = () => {
   const [formData, setFormData] = useState({ email: '', password: '' });
   const [error, setError] = useState('');
@@ -26,7 +53,10 @@ const AdminLogin = () => {
     setLoading(true);
     setError('');
     try {
-      const { data } = await axios.post('https://nec.edu.in/preconf/auth/admin-login', formData);
+      const { data } = await axios.post(
+        `${import.meta.env.VITE_API_BASE_URL}/auth/admin-login`,
+        resolveAdminLoginPayload(formData)
+      );
 
       localStorage.setItem('adminToken', data.token);
       localStorage.setItem('isAdmin', 'true');

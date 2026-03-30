@@ -1,9 +1,10 @@
 import React, { useState, useMemo, useEffect, useContext } from 'react';
 import { AuthContext } from './AuthContext';
 
-const PAYMENT_API_URL = "https://nec.edu.in/preconf/payment/user-payments";
-const ALL_PAYMENTS_API_URL = "https://nec.edu.in/preconf/payment/all-payments";
-const PAYMENT_STATUS_URL = "https://nec.edu.in/preconf/payment/status";
+const API_BASE = import.meta.env.VITE_API_BASE_URL;
+const PAYMENT_API_URL = `${API_BASE}/payment/user-payments`;
+const ALL_PAYMENTS_API_URL = `${API_BASE}/payment/all-payments`;
+const PAYMENT_STATUS_URL = `${API_BASE}/payment/status`;
 
 function PaymentStatus({ registrations = [], refreshData, loading: externalLoading }) {
   const { user } = useContext(AuthContext);

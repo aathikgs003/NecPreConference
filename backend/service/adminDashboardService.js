@@ -4,8 +4,12 @@ const Registration = require("../model/Registration");
 const { paymentModel } = require("../model/paymentModel");
 const { normalizeAccountStatus } = require("./accountStatusService");
 
-const SNAPSHOT_TTL_MS = 15000;
+const SNAPSHOT_TTL_MS = 2 * 60 * 1000;
+const SNAPSHOT_STALE_TTL_MS = 10 * 60 * 1000;
 const snapshotCache = new Map();
+const SUMMARY_TTL_MS = 45 * 1000;
+const SUMMARY_STALE_TTL_MS = 5 * 60 * 1000;
+const summaryCache = new Map();
 
 const PAYMENT_STATUS_ORDER = Object.freeze({
   Pending: 1,
@@ -428,12 +432,231 @@ const buildAnalytics = (rows) => {
   return { departmentAnalytics, eventAnalytics };
 };
 
-const buildDashboardSnapshot = async (query = {}) => {
+const buildDashboardSummaryValue = async (query = {}) => {
+  const userWhere = buildUserWhere(query);
+
+  const [userRows, registrationRows, paymentRows] = await Promise.all([
+    UserData.findAll({
+      where: userWhere,
+      attributes: ["id", "email", "role", "isAdmin", "accountStatus", "lastLogin"],
+      raw: true,
+    }),
+    Registration.findAll({
+      attributes: ["id", "userId", "contactEmail", "status", "payment", "createdAt", "updatedAt"],
+      raw: true,
+    }),
+    getDashboardPayments(),
+  ]);
+
+  const users = (userRows || []).filter(isNonAdminUser).map((user) => ({
+    ...user,
+    accountStatus: getDisplayAccountStatus(user),
+  }));
+
+  const usersById = new Map(users.map((user) => [String(user.id), user]));
+  const usersByEmail = new Map(
+    users
+      .map((user) => [getUserEmail(user), user])
+      .filter(([email]) => Boolean(email))
+  );
+
+  const registrationGroups = new Map();
+  (registrationRows || []).forEach((registration) => {
+    const resolvedUser =
+      usersById.get(String(registration?.userId || "")) ||
+      usersByEmail.get(String(registration?.contactEmail || "").trim().toLowerCase()) ||
+      null;
+
+    if (resolvedUser && !isNonAdminUser(resolvedUser)) return;
+
+    const identityKeys = [
+      registration?.userId ? `id:${registration.userId}` : null,
+      registration?.contactEmail
+        ? `email:${String(registration.contactEmail).trim().toLowerCase()}`
+        : null,
+    ].filter(Boolean);
+
+    if (identityKeys.length === 0) return;
+
+    const normalized = {
+      id: registration.id,
+      userId: registration.userId,
+      contactEmail: registration.contactEmail,
+      status: registration.status,
+      payment: registration.payment && typeof registration.payment === "object" ? registration.payment : {},
+      createdAt: registration.createdAt,
+      updatedAt: registration.updatedAt,
+    };
+
+    identityKeys.forEach((key) => {
+      if (!registrationGroups.has(key)) registrationGroups.set(key, []);
+      registrationGroups.get(key).push(normalized);
+    });
+  });
+
+  const paymentByKey = new Map();
+  (paymentRows || []).forEach((payment) => {
+    const email = String(payment?.userId || "").trim().toLowerCase();
+    if (!email || email.includes("admin")) return;
+
+    const user = usersByEmail.get(email) || null;
+    if (user && !isNonAdminUser(user)) return;
+
+    const amount = Number(payment?.amount || 0);
+    if (!Number.isFinite(amount) || amount <= 0) return;
+
+    const normalized = {
+      id: payment.id,
+      userId: email,
+      amount,
+      currency: payment.currency || "INR",
+      razorpayOrderId: payment.razorpayOrderId || null,
+      razorpayPaymentId: payment.razorpayPaymentId || null,
+      transactionId: payment.transactionId || null,
+      status: canonicalPaymentStatus(payment.status),
+      createdAt: payment.createdAt,
+      updatedAt: payment.updatedAt,
+    };
+
+    const key = paymentDedupKey(normalized);
+    paymentByKey.set(key, pickPreferredPayment(paymentByKey.get(key), normalized));
+  });
+
+  const bestPaymentByEmail = new Map();
+  Array.from(paymentByKey.values()).forEach((payment) => {
+    const email = String(payment.userId || "").trim().toLowerCase();
+    bestPaymentByEmail.set(email, pickPreferredPayment(bestPaymentByEmail.get(email), payment));
+  });
+
+  let registered = 0;
+  let pendingPayment = 0;
+  let paymentFailed = 0;
+  let totalRevenue = 0;
+  let activeNow = 0;
+  let activeUsers = 0;
+
+  users.forEach((user) => {
+    const userEmail = getUserEmail(user);
+
+    if (toTimestamp(user.lastLogin) >= Date.now() - 30 * 60 * 1000) {
+      activeNow += 1;
+    }
+
+    if (isUserActiveAccount(user)) {
+      activeUsers += 1;
+    }
+
+    const userKeys = [user.id ? `id:${user.id}` : null, userEmail ? `email:${userEmail}` : null].filter(
+      Boolean
+    );
+
+    const primaryRegistration = userKeys.reduce((currentBest, key) => {
+      const nextBest = (registrationGroups.get(key) || []).reduce(
+        (current, registration) => pickPreferredRegistration(current, registration),
+        null
+      );
+      return pickPreferredRegistration(currentBest, nextBest);
+    }, null);
+
+    const fallbackPayment = bestPaymentByEmail.get(userEmail) || null;
+    const registrationPayment = primaryRegistration?.payment || {};
+    const rawPaymentStatus = canonicalPaymentStatus(
+      registrationPayment.paymentStatus || primaryRegistration?.status || fallbackPayment?.status
+    );
+    const paymentAmount = Number(registrationPayment.amount || fallbackPayment?.amount || 0);
+    const paymentStatus =
+      Number.isFinite(paymentAmount) && paymentAmount > 0 ? rawPaymentStatus : "Pending";
+
+    if (paymentStatus === "Paid" && Number(paymentAmount) > 0) {
+      registered += 1;
+      if (isUserActiveAccount(user)) {
+        totalRevenue += paymentAmount;
+      }
+      return;
+    }
+
+    if (paymentStatus === "Failed" && Number(paymentAmount) > 0) {
+      paymentFailed += 1;
+      return;
+    }
+
+    if (Number(paymentAmount) > 0) {
+      pendingPayment += 1;
+    }
+  });
+
+  return {
+    stats: {
+      totalUsers: users.length,
+      activeNow,
+      activeUsers,
+      registered,
+      pendingPayment,
+      paymentFailed,
+      totalRevenue,
+    },
+    total: users.length,
+  };
+};
+
+const cacheFreshSummary = (cacheKey, summary, promise = null) => {
+  const builtAt = Date.now();
+  summaryCache.set(cacheKey, {
+    value: summary,
+    expiresAt: builtAt + SUMMARY_TTL_MS,
+    staleAt: builtAt + SUMMARY_STALE_TTL_MS,
+    promise,
+  });
+};
+
+const startSummaryRefresh = (cacheKey, query, previousValue = null) => {
+  const existing = summaryCache.get(cacheKey);
+  if (existing?.promise) {
+    return existing.promise;
+  }
+
+  const refreshPromise = buildDashboardSummaryValue(query)
+    .then((summary) => {
+      cacheFreshSummary(cacheKey, summary, null);
+      return summary;
+    })
+    .catch((error) => {
+      if (previousValue) {
+        summaryCache.set(cacheKey, {
+          value: previousValue,
+          expiresAt: 0,
+          staleAt: Date.now() + SUMMARY_STALE_TTL_MS,
+          promise: null,
+        });
+      } else {
+        summaryCache.delete(cacheKey);
+      }
+      throw error;
+    });
+
+  summaryCache.set(cacheKey, {
+    value: previousValue,
+    expiresAt: existing?.expiresAt || 0,
+    staleAt: existing?.staleAt || 0,
+    promise: refreshPromise,
+  });
+
+  return refreshPromise;
+};
+
+const buildDashboardSummary = async (query = {}) => {
   const cacheKey = normalizeQueryKey(query);
   const now = Date.now();
-  const cached = snapshotCache.get(cacheKey);
+  const cached = summaryCache.get(cacheKey);
 
   if (cached?.value && cached.expiresAt > now) {
+    return cached.value;
+  }
+
+  if (cached?.value && cached.staleAt > now) {
+    void startSummaryRefresh(cacheKey, query, cached.value).catch((error) => {
+      console.warn("[AdminDashboardSummary] Background refresh failed:", error?.message || error);
+    });
     return cached.value;
   }
 
@@ -441,7 +664,11 @@ const buildDashboardSnapshot = async (query = {}) => {
     return cached.promise;
   }
 
-  const snapshotPromise = (async () => {
+  return startSummaryRefresh(cacheKey, query, cached?.value || null);
+};
+
+const buildDashboardSnapshotValue = async (query = {}, options = {}) => {
+  const { includeAnalytics = true, includeTransactions = true } = options;
   const userWhere = buildUserWhere(query);
 
   const [userRows, registrationRows, paymentRows] = await Promise.all([
@@ -462,7 +689,6 @@ const buildDashboardSnapshot = async (query = {}) => {
         "createdAt",
         "lastLogin",
       ],
-      order: [["lastLogin", "DESC"], ["createdAt", "DESC"]],
       raw: true,
     }),
     Registration.findAll({
@@ -478,7 +704,6 @@ const buildDashboardSnapshot = async (query = {}) => {
         "createdAt",
         "updatedAt",
       ],
-      order: [["updatedAt", "DESC"], ["createdAt", "DESC"]],
       raw: true,
     }),
     getDashboardPayments(),
@@ -557,38 +782,43 @@ const buildDashboardSnapshot = async (query = {}) => {
     paymentByKey.set(key, pickPreferredPayment(paymentByKey.get(key), normalized));
   });
 
-  const dedupedPayments = [];
-  paymentByKey.forEach((payment) => {
-    const user = usersByEmail.get(payment.userId) || null;
-    if (!user) return;
-
-    dedupedPayments.push({
-      ...payment,
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        participantId: user.participantId || "-",
-        phone: user.phone || "",
-        department: normalizeDepartment(user.department),
-        year: user.year || "",
-        college: user.college || "",
-        role: user.role || "User",
-        accountStatus: getDisplayAccountStatus(user),
-      },
-    });
-  });
-
-  dedupedPayments.sort(
-    (left, right) =>
-      toTimestamp(right.updatedAt || right.createdAt) - toTimestamp(left.updatedAt || left.createdAt)
-  );
-
+  const dedupedPaymentRecords = Array.from(paymentByKey.values());
   const bestPaymentByEmail = new Map();
-  dedupedPayments.forEach((payment) => {
+
+  dedupedPaymentRecords.forEach((payment) => {
     const email = String(payment.userId || "").trim().toLowerCase();
     bestPaymentByEmail.set(email, pickPreferredPayment(bestPaymentByEmail.get(email), payment));
   });
+
+  const dedupedPayments = includeTransactions
+    ? dedupedPaymentRecords
+        .map((payment) => {
+    const user = usersByEmail.get(payment.userId) || null;
+          if (!user) return null;
+
+          return {
+            ...payment,
+            user: {
+              id: user.id,
+              name: user.name,
+              email: user.email,
+              participantId: user.participantId || "-",
+              phone: user.phone || "",
+              department: normalizeDepartment(user.department),
+              year: user.year || "",
+              college: user.college || "",
+              role: user.role || "User",
+              accountStatus: getDisplayAccountStatus(user),
+            },
+          };
+        })
+        .filter(Boolean)
+        .sort(
+          (left, right) =>
+            toTimestamp(right.updatedAt || right.createdAt) -
+            toTimestamp(left.updatedAt || left.createdAt)
+        )
+    : [];
 
   const registrations = users.map((user) => {
     const userEmail = getUserEmail(user);
@@ -688,6 +918,7 @@ const buildDashboardSnapshot = async (query = {}) => {
     totalUsers: users.length,
     activeNow: users.filter((user) => toTimestamp(user.lastLogin) >= Date.now() - 30 * 60 * 1000)
       .length,
+    activeUsers: users.filter((user) => isUserActiveAccount(user)).length,
     registered: registeredRows.length,
     pendingPayment: pendingRows.length,
     paymentFailed: failedRows.length,
@@ -697,44 +928,101 @@ const buildDashboardSnapshot = async (query = {}) => {
     ),
   };
 
-  const analytics = buildAnalytics(registrations);
-
   const snapshot = {
     stats,
     registrations,
     transactions: dedupedPayments,
     total: registrations.length,
-    ...analytics,
   };
 
-    snapshotCache.set(cacheKey, {
-      value: snapshot,
-      expiresAt: now + SNAPSHOT_TTL_MS,
-      promise: null,
+  if (includeAnalytics) {
+    Object.assign(snapshot, buildAnalytics(registrations));
+  }
+
+  return snapshot;
+};
+
+const cacheFreshSnapshot = (cacheKey, snapshot, promise = null) => {
+  const builtAt = Date.now();
+  snapshotCache.set(cacheKey, {
+    value: snapshot,
+    expiresAt: builtAt + SNAPSHOT_TTL_MS,
+    staleAt: builtAt + SNAPSHOT_STALE_TTL_MS,
+    promise,
+  });
+};
+
+const startSnapshotRefresh = (cacheKey, query, options = {}, previousValue = null) => {
+  const existing = snapshotCache.get(cacheKey);
+  if (existing?.promise) {
+    return existing.promise;
+  }
+
+  const refreshPromise = buildDashboardSnapshotValue(query, options)
+    .then((snapshot) => {
+      cacheFreshSnapshot(cacheKey, snapshot, null);
+      return snapshot;
+    })
+    .catch((error) => {
+      if (previousValue) {
+        snapshotCache.set(cacheKey, {
+          value: previousValue,
+          expiresAt: 0,
+          staleAt: Date.now() + SNAPSHOT_STALE_TTL_MS,
+          promise: null,
+        });
+      } else {
+        snapshotCache.delete(cacheKey);
+      }
+      throw error;
     });
 
-    return snapshot;
-  })();
-
   snapshotCache.set(cacheKey, {
-    value: null,
-    expiresAt: 0,
-    promise: snapshotPromise,
+    value: previousValue,
+    expiresAt: existing?.expiresAt || 0,
+    staleAt: existing?.staleAt || 0,
+    promise: refreshPromise,
   });
 
-  try {
-    return await snapshotPromise;
-  } catch (error) {
-    snapshotCache.delete(cacheKey);
-    throw error;
+  return refreshPromise;
+};
+
+const buildDashboardSnapshot = async (query = {}, options = {}) => {
+  const cacheKey = JSON.stringify({
+    query: JSON.parse(normalizeQueryKey(query)),
+    options: {
+      includeAnalytics: options.includeAnalytics !== false,
+      includeTransactions: options.includeTransactions !== false,
+    },
+  });
+  const now = Date.now();
+  const cached = snapshotCache.get(cacheKey);
+
+  if (cached?.value && cached.expiresAt > now) {
+    return cached.value;
   }
+
+  if (cached?.value && cached.staleAt > now) {
+    void startSnapshotRefresh(cacheKey, query, options, cached.value).catch((error) => {
+      console.warn("[AdminDashboardSnapshot] Background refresh failed:", error?.message || error);
+    });
+    return cached.value;
+  }
+
+  if (cached?.promise) {
+    return cached.promise;
+  }
+
+  return startSnapshotRefresh(cacheKey, query, options, cached?.value || null);
 };
 
 const invalidateDashboardSnapshotCache = () => {
   snapshotCache.clear();
+  summaryCache.clear();
 };
 
 module.exports = {
+  buildDashboardSummary,
   buildDashboardSnapshot,
   invalidateDashboardSnapshotCache,
   canonicalPaymentStatus,

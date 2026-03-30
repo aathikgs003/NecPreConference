@@ -1,6 +1,6 @@
 import axios from "axios";
 
-const PROFILE_BILL_API = "https://nec.edu.in/preconf/user/profile/bill";
+const PROFILE_BILL_API = `${import.meta.env.VITE_API_BASE_URL}/user/profile/bill`;
 
 const parseFileName = (contentDisposition) => {
   const value = String(contentDisposition || "");

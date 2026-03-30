@@ -53,7 +53,23 @@ const getClientIpKey = (request = {}) => {
   );
 };
 
+const normalizeLoginIdentifier = (value) => String(value || "").trim().toLowerCase();
+
+const getAuthRateLimitKey = (request = {}) => {
+  const ipKey = getClientIpKey(request);
+  const identifier =
+    normalizeLoginIdentifier(request?.body?.email) ||
+    normalizeLoginIdentifier(request?.body?.username) ||
+    normalizeLoginIdentifier(request?.query?.email);
+  const requestTarget = String(request?.originalUrl || request?.baseUrl || request?.path || "");
+  const scope = requestTarget.includes("admin-login") ? "admin-login" : "login";
+
+  return identifier ? `${scope}:${ipKey}:${identifier}` : `${scope}:${ipKey}`;
+};
+
 module.exports = {
   normalizeIp,
   getClientIpKey,
+  normalizeLoginIdentifier,
+  getAuthRateLimitKey,
 };

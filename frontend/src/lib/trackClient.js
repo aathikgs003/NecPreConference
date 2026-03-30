@@ -1,7 +1,7 @@
 // Lightweight client for posting tracking actions to the backend
 // Use Vite env variables (import.meta.env) in the browser
 // Fallback to localhost backend when env not provided
-const API_BASE = import.meta.env.VITE_CONFERENCE_API || import.meta.env.VITE_API_BASE || 'https://nec.edu.in/preconf';
+const API_BASE = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_CONFERENCE_API || import.meta.env.VITE_API_BASE || 'https://nec.edu.in/preconf';
 
 async function postAction(payload, token) {
   const res = await fetch(`${API_BASE}/track/action`, {

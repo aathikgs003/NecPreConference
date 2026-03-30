@@ -90,6 +90,11 @@ const getPaymentErrorMessage = (error, fallbackMessage) => {
   return apiMessage || error?.message || fallbackMessage;
 };
 
+const sleep = (ms) =>
+  new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+
 const loadRazorpayScript = () =>
   new Promise((resolve, reject) => {
     if (window.Razorpay) {
@@ -183,6 +188,56 @@ const Payment = () => {
     } catch (e) {
       console.warn("[Payment] Failed to mark payment as Failed:", e?.message || e);
     }
+  };
+
+  const reconcilePayment = async (orderId, paymentId, options = {}) => {
+    const {
+      attempts = 4,
+      delayMs = 2500,
+    } = options;
+
+    let lastKnownStatus = "Pending";
+
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        const { data } = await axios.post(
+          `${API_BASE_URL}/payment/reconcile`,
+          {
+            razorpayOrderId: orderId,
+            razorpayPaymentId: paymentId,
+          },
+          {
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${getAuthToken()}`,
+            },
+            timeout: 15000,
+          }
+        );
+
+        const normalizedStatus = String(data?.status || "").trim() || "Pending";
+        lastKnownStatus = normalizedStatus;
+
+        if (normalizedStatus === "Paid") {
+          return { recovered: true, status: "Paid" };
+        }
+
+        if (normalizedStatus === "Failed") {
+          return { recovered: false, status: "Failed" };
+        }
+      } catch (recoveryError) {
+        console.warn("[Payment] Reconciliation attempt failed:", recoveryError?.message || recoveryError);
+      }
+
+      if (attempt < attempts - 1) {
+        await sleep(delayMs);
+      }
+    }
+
+    return {
+      recovered: false,
+      status: lastKnownStatus,
+    };
   };
 
   const handleRegistration = async (paymentDetails = {}) => {
@@ -309,8 +364,25 @@ const Payment = () => {
               throw new Error(verifyResponse.data.error || "Payment verification failed");
             }
           } catch (err) {
-            await markPaymentFailed(orderId, null, "verification_failed");
-            const errorMessage = getPaymentErrorMessage(err, "Payment verification failed");
+            const recoveryResult = await reconcilePayment(
+              response.razorpay_order_id,
+              response.razorpay_payment_id
+            );
+
+            if (recoveryResult.recovered) {
+              paymentCompleted = true;
+              await handleRegistration({
+                razorpayOrderId: response.razorpay_order_id,
+                razorpayPaymentId: response.razorpay_payment_id,
+                transactionId: response.razorpay_payment_id,
+              });
+              return;
+            }
+
+            const errorMessage =
+              recoveryResult.status === "Failed"
+                ? "Payment could not be completed. No successful capture was confirmed."
+                : "Payment is taking longer to confirm. Do not pay again. Please wait a moment and check your registration status.";
             setError(errorMessage);
             setModalMessage(errorMessage);
             setShowModal(true);

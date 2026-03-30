@@ -5,6 +5,7 @@ const authAdmin = require('../middleware/authAdmin');
 // Destructure ALL exported functions
 const { 
     getAllRegistrations, 
+    getDashboardSummary,
     updateAccountStatus,
     markAttendance, 
     markAttendanceBulk,
@@ -24,6 +25,7 @@ router.use(authAdmin);
 // Define Routes
 
 // 1. Main Data
+router.get('/dashboard-summary', getDashboardSummary);
 router.get('/registrations', getAllRegistrations);
 router.patch('/account-status', updateAccountStatus);
 

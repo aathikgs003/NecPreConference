@@ -1,9 +1,16 @@
 const { paymentModel } = require('../model/paymentModel');
 const User = require('../model/User');
 const Registration = require('../model/Registration');
-const { sendFailedPaymentEmail, sendEventBookConfirmationEmail } = require('../config/email');
-const { createOrder: razorpayCreateOrder, verifyPaymentSignature } = require('../service/razorpayService');
+const { sendFailedPaymentEmail } = require('../config/email');
+const {
+  createOrder: razorpayCreateOrder,
+  fetchPaymentFromRazorpay,
+  verifyPaymentSignature,
+  verifyWebhookSignature,
+} = require('../service/razorpayService');
 const { invalidateDashboardSnapshotCache } = require('../service/adminDashboardService');
+const { sendPaidRegistrationConfirmation } = require('../service/paidRegistrationConfirmationService');
+const { runInBackground } = require('../service/backgroundTaskService');
 
 const toCanonicalStatus = (status) => {
   const normalized = String(status || '').toLowerCase();
@@ -32,12 +39,145 @@ const normalizeEvents = (events) =>
     .map((name) => String(name).trim())
     .filter(Boolean);
 
+const toRupees = (value) => {
+  const numericValue = Number(value || 0);
+  return Number.isFinite(numericValue) ? numericValue / 100 : 0;
+};
+
+const getPaymentByOrderIdAsync = (razorpayOrderId) =>
+  new Promise((resolve, reject) => {
+    paymentModel.getPaymentByOrderId(razorpayOrderId, (err, payment) => {
+      if (err) return reject(err);
+      return resolve(payment || null);
+    });
+  });
+
+const createPaymentAsync = (paymentData) =>
+  new Promise((resolve, reject) => {
+    paymentModel.createPayment(paymentData, (err, result) => {
+      if (err) return reject(err);
+      return resolve(result);
+    });
+  });
+
+const updatePaymentStatusIfCurrentInAsync = (
+  razorpayOrderId,
+  nextStatus,
+  currentStatuses,
+  razorpayPaymentId,
+  transactionId
+) =>
+  new Promise((resolve, reject) => {
+    paymentModel.updatePaymentStatusIfCurrentIn(
+      razorpayOrderId,
+      nextStatus,
+      currentStatuses,
+      razorpayPaymentId,
+      transactionId,
+      (err, result) => {
+        if (err) return reject(err);
+        return resolve(result);
+      }
+    );
+  });
+
+const ensurePaymentRecord = async ({
+  razorpayOrderId,
+  razorpayPaymentId,
+  userEmail,
+  events,
+  amount,
+  currency,
+  status,
+  transactionId,
+}) => {
+  if (!razorpayOrderId) return null;
+
+  const existingPayment = await getPaymentByOrderIdAsync(razorpayOrderId);
+  if (existingPayment || !userEmail) return existingPayment;
+
+  await createPaymentAsync({
+    userId: userEmail,
+    events,
+    amount,
+    currency,
+    razorpayOrderId,
+    razorpayPaymentId,
+    status,
+    transactionId,
+  });
+
+  return getPaymentByOrderIdAsync(razorpayOrderId);
+};
+
+const queuePaidRegistrationConfirmation = ({
+  paymentRow,
+  razorpayOrderId,
+  razorpayPaymentId,
+  upiId,
+  paymentDate,
+}) => {
+  if (!paymentRow?.userId) return;
+
+  const userEmail = paymentRow.userId;
+  const registeredEvents = normalizeEvents(paymentRow.events);
+
+  runInBackground('paid-registration-confirmation', async () => {
+    const user = await User.findOne({ where: { email: userEmail } });
+    const reg = await Registration.findOne({
+      where: { contactEmail: userEmail },
+      order: [['updatedAt', 'DESC']]
+    });
+
+    const effectiveEvents = registeredEvents.length
+      ? registeredEvents
+      : (Array.isArray(reg?.selectedEvents) ? reg.selectedEvents : []);
+
+    const emailResult = await sendPaidRegistrationConfirmation({
+      registration: reg,
+      user,
+      email: userEmail,
+      userData: {
+        name: user?.name || 'Participant',
+        email: userEmail,
+        participantId: user?.participantId || user?.id || '-',
+        phone: user?.phone || '-',
+        department: user?.department || '-',
+        year: user?.year || '-',
+        college: user?.college || '-',
+        role: user?.role || 'Participant',
+        events: effectiveEvents
+      },
+      orderId: razorpayOrderId,
+      paymentId: razorpayPaymentId,
+      transactionId: razorpayPaymentId,
+      amount: paymentRow.amount,
+      currency: paymentRow.currency || 'INR',
+      paymentDate: paymentDate || paymentRow.updatedAt || reg?.payment?.date || new Date(),
+      upiId: upiId || null,
+      events: effectiveEvents
+    });
+
+    if (!emailResult?.sent && !emailResult?.skipped) {
+      console.warn(
+        'Event confirmation email warning:',
+        emailResult?.reason || 'unknown_send_failure'
+      );
+    }
+  });
+};
+
 const syncRegistrationFromPayment = async ({
   userEmail,
   events,
   amount,
   status,
-  transactionId
+  transactionId,
+  orderId,
+  paymentId,
+  currency,
+  paymentDate,
+  upiId,
 }) => {
   if (!userEmail) return;
 
@@ -61,8 +201,12 @@ const syncRegistrationFromPayment = async ({
         ...paymentJson,
         paymentStatus: canonicalStatus,
         amount: amount ?? paymentJson.amount ?? 0,
-        transactionId: transactionId || paymentJson.transactionId || null,
-        date: now
+        currency: currency || paymentJson.currency || 'INR',
+        orderId: orderId || paymentJson.orderId || null,
+        paymentId: paymentId || paymentJson.paymentId || transactionId || null,
+        transactionId: transactionId || paymentJson.transactionId || paymentId || null,
+        upiId: upiId || paymentJson.upiId || null,
+        date: paymentDate || now
       },
       activityLog:[
         ...(reg.activityLog || []),
@@ -85,8 +229,12 @@ const syncRegistrationFromPayment = async ({
     payment: {
       amount: amount || 0,
       paymentStatus: canonicalStatus,
-      transactionId: transactionId || null,
-      date: now
+      currency: currency || 'INR',
+      orderId: orderId || null,
+      paymentId: paymentId || transactionId || null,
+      transactionId: transactionId || paymentId || null,
+      upiId: upiId || null,
+      date: paymentDate || now
     },
     activityLog:[
       {
@@ -97,6 +245,290 @@ const syncRegistrationFromPayment = async ({
     attendance: {}
   });
   invalidateDashboardSnapshotCache();
+};
+
+const finalizePaidPayment = async ({
+  razorpayOrderId,
+  razorpayPaymentId,
+  upiId,
+  amount,
+  currency,
+  events,
+  paymentDate,
+  userEmailHint,
+}) => {
+  let paymentRow = await ensurePaymentRecord({
+    razorpayOrderId,
+    razorpayPaymentId,
+    userEmail: userEmailHint,
+    events,
+    amount,
+    currency,
+    status: 'Paid',
+    transactionId: razorpayPaymentId,
+  });
+
+  if (!paymentRow) {
+    return { success: false, error: 'Payment record not found for order reconciliation.' };
+  }
+
+  const currentStatus = toCanonicalStatus(paymentRow.status);
+  let statusChanged = false;
+
+  if (currentStatus !== 'Paid') {
+    const updateResult = await updatePaymentStatusIfCurrentInAsync(
+      razorpayOrderId,
+      'Paid',
+      ['Pending', 'Failed'],
+      razorpayPaymentId,
+      razorpayPaymentId
+    );
+    statusChanged = Number(updateResult?.affectedRows || 0) > 0;
+    paymentRow = await getPaymentByOrderIdAsync(razorpayOrderId);
+  }
+
+  if (!paymentRow || toCanonicalStatus(paymentRow.status) !== 'Paid') {
+    return {
+      success: false,
+      error: 'Unable to finalize payment as paid.',
+      paymentRow,
+    };
+  }
+
+  await syncRegistrationFromPayment({
+    userEmail: paymentRow.userId,
+    events: paymentRow.events,
+    amount: paymentRow.amount ?? amount ?? 0,
+    status: 'Paid',
+    transactionId: razorpayPaymentId,
+    orderId: razorpayOrderId,
+    paymentId: razorpayPaymentId,
+    currency: paymentRow.currency || currency || 'INR',
+    paymentDate: paymentDate || paymentRow.updatedAt || new Date(),
+    upiId: upiId || null
+  });
+
+  if (statusChanged) {
+    queuePaidRegistrationConfirmation({
+      paymentRow,
+      razorpayOrderId,
+      razorpayPaymentId,
+      upiId,
+      paymentDate,
+    });
+  }
+
+  return {
+    success: true,
+    statusChanged,
+    paymentRow,
+    status: 'Paid',
+  };
+};
+
+const finalizeFailedPayment = async ({
+  razorpayOrderId,
+  razorpayPaymentId,
+  error,
+  amount,
+  currency,
+  events,
+  paymentDate,
+  userEmailHint,
+}) => {
+  let paymentRow = await ensurePaymentRecord({
+    razorpayOrderId,
+    razorpayPaymentId,
+    userEmail: userEmailHint,
+    events,
+    amount,
+    currency,
+    status: 'Failed',
+    transactionId: razorpayPaymentId,
+  });
+
+  if (!paymentRow) {
+    return { success: false, error: 'Payment record not found for failed payment handling.' };
+  }
+
+  const currentStatus = toCanonicalStatus(paymentRow.status);
+  if (currentStatus === 'Paid') {
+    return {
+      success: true,
+      statusChanged: false,
+      paymentRow,
+      status: 'Paid',
+    };
+  }
+
+  let statusChanged = false;
+
+  if (currentStatus !== 'Failed') {
+    const updateResult = await updatePaymentStatusIfCurrentInAsync(
+      razorpayOrderId,
+      'Failed',
+      ['Pending'],
+      razorpayPaymentId || null,
+      null
+    );
+    statusChanged = Number(updateResult?.affectedRows || 0) > 0;
+    paymentRow = await getPaymentByOrderIdAsync(razorpayOrderId);
+  }
+
+  if (!paymentRow || toCanonicalStatus(paymentRow.status) !== 'Failed') {
+    return {
+      success: false,
+      error: 'Unable to finalize payment as failed.',
+      paymentRow,
+    };
+  }
+
+  if (statusChanged) {
+    const userEmail = paymentRow.userId;
+    const user = await User.findOne({ where: { email: userEmail } });
+    const reg = await Registration.findOne({
+      where: { contactEmail: userEmail },
+      order: [['updatedAt', 'DESC']]
+    });
+    const normalizedPaymentEvents = normalizeEvents(paymentRow.events);
+
+    if (reg) {
+      const paymentJson = reg.payment || {};
+      await reg.update({
+        status: 'Failed',
+        selectedEvents: normalizedPaymentEvents.length
+          ? Array.from(new Set([...(Array.isArray(reg.selectedEvents) ? reg.selectedEvents : []), ...normalizedPaymentEvents]))
+          : (Array.isArray(reg.selectedEvents) ? reg.selectedEvents : []),
+        payment: {
+          ...paymentJson,
+          paymentStatus: 'Failed',
+          currency: paymentRow.currency || paymentJson.currency || currency || 'INR',
+          orderId: razorpayOrderId || paymentJson.orderId || null,
+          paymentId: razorpayPaymentId || paymentJson.paymentId || null,
+          transactionId: razorpayPaymentId || paymentJson.transactionId || null,
+          amount: paymentRow.amount || paymentJson.amount || amount || 0,
+          upiId: paymentJson.upiId || null,
+          date: paymentDate || new Date()
+        },
+        activityLog: [
+          ...(reg.activityLog || []),
+          { action: 'Payment Failed', timestamp: new Date() }
+        ]
+      });
+      invalidateDashboardSnapshotCache();
+    } else {
+      await syncRegistrationFromPayment({
+        userEmail,
+        events: paymentRow.events,
+        amount: paymentRow.amount || amount || 0,
+        status: 'Failed',
+        transactionId: razorpayPaymentId || null,
+        orderId: razorpayOrderId,
+        paymentId: razorpayPaymentId || null,
+        currency: paymentRow.currency || currency || 'INR',
+        paymentDate: paymentDate || new Date()
+      });
+    }
+
+    await sendFailedPaymentEmail(
+      { name: user?.name || 'Participant', email: userEmail },
+      {
+        razorpayOrderId,
+        razorpayPaymentId: razorpayPaymentId || paymentRow.razorpayPaymentId || null,
+        reason: error || 'payment_failed_or_cancelled',
+        amount: paymentRow.amount || amount || 0,
+        events: paymentRow.events || events || [],
+      }
+    );
+  }
+
+  return {
+    success: true,
+    statusChanged,
+    paymentRow,
+    status: toCanonicalStatus(paymentRow.status),
+  };
+};
+
+const reconcilePaymentWithGateway = async ({
+  razorpayOrderId,
+  razorpayPaymentId,
+}) => {
+  const paymentRow = razorpayOrderId
+    ? await getPaymentByOrderIdAsync(razorpayOrderId)
+    : null;
+  const effectiveOrderId = razorpayOrderId || paymentRow?.razorpayOrderId || null;
+  const effectivePaymentId = razorpayPaymentId || paymentRow?.razorpayPaymentId || null;
+
+  if (!effectiveOrderId) {
+    return { success: false, error: 'razorpayOrderId required for reconciliation.' };
+  }
+
+  if (!effectivePaymentId) {
+    return {
+      success: true,
+      reconciled: false,
+      status: paymentRow ? toCanonicalStatus(paymentRow.status) : 'Pending',
+      paymentRow,
+    };
+  }
+
+  const gatewayResult = await fetchPaymentFromRazorpay(effectivePaymentId);
+  if (!gatewayResult?.success || !gatewayResult?.payment) {
+    return {
+      success: false,
+      error: gatewayResult?.error || 'Unable to fetch payment status from Razorpay.',
+      paymentRow,
+    };
+  }
+
+  const gatewayPayment = gatewayResult.payment;
+  const gatewayStatus = toCanonicalStatus(gatewayPayment.status);
+
+  if (gatewayStatus === 'Paid') {
+    const finalized = await finalizePaidPayment({
+      razorpayOrderId: effectiveOrderId,
+      razorpayPaymentId: effectivePaymentId,
+      amount: paymentRow?.amount ?? toRupees(gatewayPayment.amount),
+      currency: paymentRow?.currency || gatewayPayment.currency || 'INR',
+      events: paymentRow?.events || [],
+      paymentDate: gatewayPayment.captured_at
+        ? new Date(Number(gatewayPayment.captured_at) * 1000)
+        : new Date(),
+      userEmailHint: paymentRow?.userId || gatewayPayment.email || gatewayPayment.notes?.userId || null,
+    });
+    return {
+      ...finalized,
+      reconciled: finalized.success,
+      gatewayStatus,
+    };
+  }
+
+  if (gatewayStatus === 'Failed') {
+    const finalized = await finalizeFailedPayment({
+      razorpayOrderId: effectiveOrderId,
+      razorpayPaymentId: effectivePaymentId,
+      error: gatewayPayment.error_description || 'payment_failed',
+      amount: paymentRow?.amount ?? toRupees(gatewayPayment.amount),
+      currency: paymentRow?.currency || gatewayPayment.currency || 'INR',
+      events: paymentRow?.events || [],
+      paymentDate: new Date(),
+      userEmailHint: paymentRow?.userId || gatewayPayment.email || gatewayPayment.notes?.userId || null,
+    });
+    return {
+      ...finalized,
+      reconciled: finalized.success,
+      gatewayStatus,
+    };
+  }
+
+  return {
+    success: true,
+    reconciled: false,
+    status: gatewayStatus,
+    gatewayStatus,
+    paymentRow,
+  };
 };
 
 // helper to respond with standardized error
@@ -160,7 +592,11 @@ const createOrder = async (req, res) => {
             events: pending.events,
             amount: pending.amount,
             status: 'Pending',
-            transactionId: pending.transactionId || pending.razorpayPaymentId || null
+            transactionId: pending.transactionId || pending.razorpayPaymentId || null,
+            orderId: pending.razorpayOrderId || null,
+            paymentId: pending.razorpayPaymentId || null,
+            currency: pending.currency || 'INR',
+            paymentDate: pending.updatedAt || pending.createdAt || new Date()
           });
           return res.json({
             keyId: process.env.RAZORPAY_KEY_ID,
@@ -229,7 +665,12 @@ const createOrder = async (req, res) => {
           events,
           amount: rupees,
           status: 'Pending',
-          transactionId: null
+          transactionId: null,
+          orderId: order.id,
+          paymentId: null,
+          currency,
+          paymentDate: new Date(),
+          upiId: upiId || null
         });
 
         // Send order back to frontend successfully
@@ -252,7 +693,7 @@ const createOrder = async (req, res) => {
 };
 
 // POST /payment/verify
-const verify = (req, res) => {
+const verify = async (req, res) => {
   const { razorpayOrderId, razorpayPaymentId, razorpaySignature, upiId } = req.body;
 
   if (upiId) {
@@ -264,162 +705,157 @@ const verify = (req, res) => {
     return res.status(400).json({ verified: false, error: check.error });
   }
 
-  paymentModel.updatePaymentStatusIfCurrent(
-    razorpayOrderId,
-    'Paid',
-    'Pending',
-    razorpayPaymentId,
-    razorpayPaymentId,
-    (err) => {
-      if (err) {
-        console.error('Error updating status after verification:', err);
-        return handleError(res, err);
-      }
+  try {
+    const finalized = await finalizePaidPayment({
+      razorpayOrderId,
+      razorpayPaymentId,
+      upiId: upiId || null,
+      paymentDate: new Date(),
+    });
 
-      paymentModel.getPaymentByOrderId(razorpayOrderId, async (fetchErr, paymentRow) => {
-        try {
-          if (!fetchErr && paymentRow) {
-            await syncRegistrationFromPayment({
-              userEmail: paymentRow.userId,
-              events: paymentRow.events,
-              amount: paymentRow.amount,
-              status: 'Paid',
-              transactionId: razorpayPaymentId
-            });
-
-            const userEmail = paymentRow.userId;
-            const user = await User.findOne({ where: { email: userEmail } });
-            const reg = await Registration.findOne({
-              where: { contactEmail: userEmail },
-              order: [['updatedAt', 'DESC']]
-            });
-
-            const registeredEvents = normalizeEvents(paymentRow.events);
-            const effectiveEvents = registeredEvents.length
-              ? registeredEvents
-               : (Array.isArray(reg?.selectedEvents) ? reg.selectedEvents : []);
-
-            const emailSent = await sendEventBookConfirmationEmail(
-              {
-                name: user?.name || 'Participant',
-                email: userEmail,
-                participantId: user?.participantId || user?.id || '-',
-                phone: user?.phone || '-',
-                department: user?.department || '-',
-                year: user?.year || '-',
-                college: user?.college || '-',
-                role: user?.role || 'Participant',
-                events: effectiveEvents
-              },
-              razorpayPaymentId,
-              paymentRow.amount,
-              {
-                registrationId: reg?.id || '-',
-                participantId: user?.participantId || user?.id || '-',
-                name: user?.name || 'Participant',
-                email: userEmail,
-                phone: user?.phone || '-',
-                department: user?.department || '-',
-                year: user?.year || '-',
-                college: user?.college || '-',
-                role: user?.role || 'Participant',
-                paymentStatus: 'Paid',
-                paymentDate: paymentRow.updatedAt || reg?.payment?.date || new Date(),
-                events: effectiveEvents,
-                orderId: razorpayOrderId,
-                paymentId: razorpayPaymentId,
-                upiId: upiId || null,
-                currency: paymentRow.currency || 'INR'
-              }
-            );
-
-            if (!emailSent) {
-              console.warn('Event confirmation email warning: sendEventBookConfirmationEmail returned false');
-            }
-          }
-        } catch (syncErr) {
-          console.warn('Registration/email sync warning on verify:', syncErr?.message || syncErr);
-        } finally {
-          res.json({
-            verified: true,
-            orderId: razorpayOrderId,
-            paymentId: razorpayPaymentId,
-            transactionId: razorpayPaymentId,
-            status: 'Paid',
-            upiId: upiId || null
-          });
-        }
+    if (!finalized.success) {
+      console.warn('Payment verification finalized unsuccessfully:', finalized.error);
+      return res.status(409).json({
+        verified: false,
+        error: finalized.error || 'Unable to confirm payment at this time.',
+        status: finalized.paymentRow ? toCanonicalStatus(finalized.paymentRow.status) : 'Pending',
       });
     }
-  );
+
+    return res.json({
+      verified: true,
+      orderId: razorpayOrderId,
+      paymentId: razorpayPaymentId,
+      transactionId: razorpayPaymentId,
+      status: finalized.status,
+      reconciled: finalized.statusChanged,
+      upiId: upiId || null
+    });
+  } catch (err) {
+    console.error('Error updating status after verification:', err);
+    return handleError(res, err);
+  }
 };
 
 // POST /payment/failure
-const failure = (req, res) => {
+const failure = async (req, res) => {
   const { razorpayOrderId, razorpayPaymentId, error } = req.body;
   if (!razorpayOrderId) return res.status(400).json({ success: false, error: 'razorpayOrderId required' });
-  
-  paymentModel.updatePaymentStatusIfCurrent(razorpayOrderId, 'Failed', 'Pending', razorpayPaymentId || null, null, (err, result) => {
-    if (err) console.error('Error marking payment failed:', err);
-    
-    if ((result?.affectedRows || 0) > 0) {
-      paymentModel.getPaymentByOrderId(razorpayOrderId, async (fetchErr, paymentRow) => {
-        if (fetchErr || !paymentRow) return;
-        try {
-          const userEmail = paymentRow.userId; 
-          const user = await User.findOne({ where: { email: userEmail } });
-          const reg = await Registration.findOne({
-            where: { contactEmail: userEmail },
-            order: [['updatedAt', 'DESC']]
-          });
-          const normalizedPaymentEvents = normalizeEvents(paymentRow.events);
-          
-          if (reg) {
-            const paymentJson = reg.payment || {};
-            await reg.update({
-              status: 'Failed',
-              selectedEvents: normalizedPaymentEvents.length
-                ? Array.from(new Set([...(Array.isArray(reg.selectedEvents) ? reg.selectedEvents : []), ...normalizedPaymentEvents]))
-                : (Array.isArray(reg.selectedEvents) ? reg.selectedEvents :[]),
-              payment: {
-                ...paymentJson,
-                paymentStatus: 'Failed',
-                transactionId: razorpayPaymentId || paymentJson.transactionId || null,
-                amount: paymentRow.amount || paymentJson.amount || 0,
-                date: new Date()
-              },
-              activityLog:[
-                ...(reg.activityLog || []),
-                { action: 'Payment Failed', timestamp: new Date() }
-              ]
-            });
-          } else {
-            await syncRegistrationFromPayment({
-              userEmail,
-              events: paymentRow.events,
-              amount: paymentRow.amount,
-              status: 'Failed',
-              transactionId: razorpayPaymentId || null
-            });
-          }
 
-          await sendFailedPaymentEmail(
-            { name: user?.name || 'Participant', email: userEmail },
-            {
-              razorpayOrderId,
-              razorpayPaymentId: razorpayPaymentId || paymentRow.razorpayPaymentId || null,
-              reason: error || 'payment_failed_or_cancelled',
-              amount: paymentRow.amount,
-              events: paymentRow.events,
-            }
-          );
-        } catch (mailErr) {
-          console.warn('Failed payment email send warning:', mailErr?.message || mailErr);
-        }
+  try {
+    const finalized = await finalizeFailedPayment({
+      razorpayOrderId,
+      razorpayPaymentId: razorpayPaymentId || null,
+      error,
+      paymentDate: new Date(),
+    });
+
+    return res.json({
+      success: finalized.success,
+      updated: finalized.statusChanged ? 1 : 0,
+      status: finalized.status || 'Pending',
+    });
+  } catch (err) {
+    console.error('Error marking payment failed:', err);
+    return handleError(res, err);
+  }
+};
+
+// POST /payment/reconcile
+const reconcile = async (req, res) => {
+  const { razorpayOrderId, razorpayPaymentId } = req.body || {};
+  if (!razorpayOrderId) {
+    return res.status(400).json({ reconciled: false, error: 'razorpayOrderId required' });
+  }
+
+  try {
+    const reconciliation = await reconcilePaymentWithGateway({
+      razorpayOrderId,
+      razorpayPaymentId: razorpayPaymentId || null,
+    });
+
+    if (!reconciliation.success) {
+      return res.status(502).json({
+        reconciled: false,
+        error: reconciliation.error || 'Unable to reconcile payment right now.',
+        status: reconciliation.paymentRow
+          ? toCanonicalStatus(reconciliation.paymentRow.status)
+          : 'Pending',
       });
     }
-    res.json({ success: true, updated: result?.affectedRows || 0 });
-  });
+
+    return res.json({
+      reconciled: Boolean(reconciliation.reconciled),
+      orderId: razorpayOrderId,
+      paymentId:
+        razorpayPaymentId ||
+        reconciliation.paymentRow?.razorpayPaymentId ||
+        null,
+      status: reconciliation.status || reconciliation.gatewayStatus || 'Pending',
+    });
+  } catch (err) {
+    console.error('Payment reconciliation error:', err);
+    return handleError(res, err);
+  }
+};
+
+// POST /payment/webhook
+const webhook = async (req, res) => {
+  const signature = req.headers['x-razorpay-signature'];
+  const rawBody = req.rawBody || '';
+
+  if (!verifyWebhookSignature(rawBody, signature)) {
+    return res.status(400).json({ received: false, error: 'Invalid webhook signature' });
+  }
+
+  const eventType = req.body?.event;
+  const paymentEntity = req.body?.payload?.payment?.entity;
+
+  try {
+    if (eventType === 'payment.captured' && paymentEntity?.order_id && paymentEntity?.id) {
+      const finalized = await finalizePaidPayment({
+        razorpayOrderId: paymentEntity.order_id,
+        razorpayPaymentId: paymentEntity.id,
+        amount: toRupees(paymentEntity.amount),
+        currency: paymentEntity.currency || 'INR',
+        events: paymentEntity.notes?.events || [],
+        paymentDate: paymentEntity.captured_at
+          ? new Date(Number(paymentEntity.captured_at) * 1000)
+          : new Date(),
+        userEmailHint: paymentEntity.email || paymentEntity.notes?.userId || null,
+      });
+
+      return res.status(finalized.success ? 200 : 202).json({
+        received: true,
+        processed: finalized.success,
+        status: finalized.success ? 'Paid' : 'Pending',
+      });
+    }
+
+    if (eventType === 'payment.failed' && paymentEntity?.order_id) {
+      const finalized = await finalizeFailedPayment({
+        razorpayOrderId: paymentEntity.order_id,
+        razorpayPaymentId: paymentEntity.id || null,
+        error: paymentEntity.error_description || 'payment_failed',
+        amount: toRupees(paymentEntity.amount),
+        currency: paymentEntity.currency || 'INR',
+        events: paymentEntity.notes?.events || [],
+        paymentDate: new Date(),
+        userEmailHint: paymentEntity.email || paymentEntity.notes?.userId || null,
+      });
+
+      return res.status(finalized.success ? 200 : 202).json({
+        received: true,
+        processed: finalized.success,
+        status: finalized.status || 'Pending',
+      });
+    }
+
+    return res.json({ received: true, ignored: true });
+  } catch (err) {
+    console.error('Payment webhook processing error:', err);
+    return handleError(res, err);
+  }
 };
 
 module.exports = {
@@ -428,5 +864,7 @@ module.exports = {
   getStatus,
   createOrder,
   verify,
-  failure
+  failure,
+  reconcile,
+  webhook
 };

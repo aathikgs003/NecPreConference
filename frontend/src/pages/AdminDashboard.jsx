@@ -6,7 +6,7 @@ import QrScannerPanel from '../components/QrScannerPanel';
 import { useConference } from '../context/ConferenceContext';
 import { 
   Download, Users, DollarSign, LogOut, CheckCircle, Clock, Loader2, 
-  Shield, XCircle, BarChart3, TrendingUp, Eye, Filter, Mail, Menu, CalendarCheck, Check, X, Search, ChevronDown,
+  Shield, XCircle, BarChart3, TrendingUp, Eye, Filter, Menu, CalendarCheck, Check, X, Search, ChevronDown, ChevronLeft, ChevronRight,
   Database, QrCode
 } from 'lucide-react';
 
@@ -447,11 +447,71 @@ const AdminTabList = ({ activeTab, onSelectTab, onAfterSelect, className = '' })
   </nav>
 );
 
-const ADMIN_DASHBOARD_CACHE_KEY = 'necAdminDashboardSnapshot';
+const TABLE_PAGE_SIZE = 30;
 
-const readAdminDashboardCache = () => {
+const paginateRows = (rows, currentPage, pageSize = TABLE_PAGE_SIZE) => {
+  const totalItems = rows.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const page = Math.min(Math.max(currentPage, 1), totalPages);
+  const startIndex = totalItems === 0 ? 0 : (page - 1) * pageSize;
+  const endIndex = Math.min(startIndex + pageSize, totalItems);
+
+  return {
+    rows: rows.slice(startIndex, endIndex),
+    page,
+    pageSize,
+    totalItems,
+    totalPages,
+    startIndex,
+    endIndex,
+  };
+};
+
+const PaginationControls = ({ pagination, onPageChange, noun = 'records' }) => {
+  if (!pagination || pagination.totalItems === 0) return null;
+
+  const { page, totalPages, startIndex, endIndex, totalItems } = pagination;
+
+  return (
+    <div className="mt-4 flex flex-col gap-3 border-t border-purple-500/20 pt-4 sm:flex-row sm:items-center sm:justify-between">
+      <p className="text-xs text-gray-400">
+        Showing <strong className="text-white">{startIndex + 1}</strong>-
+        <strong className="text-white">{endIndex}</strong> of{' '}
+        <strong className="text-white">{totalItems}</strong> {noun}
+      </p>
+      <div className="flex items-center gap-2 self-start sm:self-auto">
+        <button
+          type="button"
+          onClick={() => onPageChange(page - 1)}
+          disabled={page === 1}
+          className="inline-flex items-center gap-2 rounded-lg border border-purple-500/30 bg-[#0a0412] px-3 py-2 text-xs font-semibold text-white transition hover:border-purple-400 hover:bg-purple-500/10 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <ChevronLeft size={14} />
+          Prev
+        </button>
+        <span className="rounded-lg border border-purple-500/20 bg-[#0a0412] px-3 py-2 text-xs font-semibold text-purple-200">
+          Page {page} / {totalPages}
+        </span>
+        <button
+          type="button"
+          onClick={() => onPageChange(page + 1)}
+          disabled={page >= totalPages}
+          className="inline-flex items-center gap-2 rounded-lg border border-purple-500/30 bg-[#0a0412] px-3 py-2 text-xs font-semibold text-white transition hover:border-purple-400 hover:bg-purple-500/10 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Next
+          <ChevronRight size={14} />
+        </button>
+      </div>
+    </div>
+  );
+};
+
+const ADMIN_DASHBOARD_CACHE_KEY = 'necAdminDashboardSnapshot';
+const ADMIN_DASHBOARD_SUMMARY_CACHE_KEY = 'necAdminDashboardSummary';
+
+const readDashboardCache = (cacheKey) => {
   try {
-    const raw = sessionStorage.getItem(ADMIN_DASHBOARD_CACHE_KEY);
+    const raw = sessionStorage.getItem(cacheKey);
     if (!raw) return null;
 
     const parsed = JSON.parse(raw);
@@ -461,10 +521,10 @@ const readAdminDashboardCache = () => {
   }
 };
 
-const writeAdminDashboardCache = (data) => {
+const writeDashboardCache = (cacheKey, data) => {
   try {
     sessionStorage.setItem(
-      ADMIN_DASHBOARD_CACHE_KEY,
+      cacheKey,
       JSON.stringify({
         savedAt: Date.now(),
         data,
@@ -475,6 +535,19 @@ const writeAdminDashboardCache = (data) => {
   }
 };
 
+const readAdminDashboardCache = () => readDashboardCache(ADMIN_DASHBOARD_CACHE_KEY);
+const writeAdminDashboardCache = (data) => writeDashboardCache(ADMIN_DASHBOARD_CACHE_KEY, data);
+const readAdminDashboardSummaryCache = () => readDashboardCache(ADMIN_DASHBOARD_SUMMARY_CACHE_KEY);
+const writeAdminDashboardSummaryCache = (data) =>
+  writeDashboardCache(ADMIN_DASHBOARD_SUMMARY_CACHE_KEY, data);
+const API_BASE_URL = (
+  import.meta.env.VITE_CONFERENCE_API ||
+  import.meta.env.VITE_API_BASE ||
+  import.meta.env.VITE_API_BASE_URL ||
+  'https://nec.edu.in/preconf'
+).replace(/\/$/, '');
+const ADMIN_API_BASE = `${API_BASE_URL}/admin`;
+
 // --- Main Component ---
 const AdminDashboard = () => {
   const navigate = useNavigate();
@@ -484,6 +557,8 @@ const AdminDashboard = () => {
   const [attendees, setAttendees] = useState([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('dashboard');
+  const [dashboardStats, setDashboardStats] = useState(null);
+  const [hasDetailedData, setHasDetailedData] = useState(false);
   
   // Filter States
   const[selectedDept, setSelectedDept] = useState('All');
@@ -492,20 +567,21 @@ const AdminDashboard = () => {
   const[selectedEventCount, setSelectedEventCount] = useState('All');
   const [searchTerm, setSearchTerm] = useState('');
   const[eventSearchTerm, setEventSearchTerm] = useState('');
+  const [reportsPage, setReportsPage] = useState(1);
+  const [attendancePage, setAttendancePage] = useState(1);
+  const [dbStatusPage, setDbStatusPage] = useState(1);
   
   const [departments, setDepartments] = useState(EVENT_DEPARTMENT_ORDER);
   const [events, setEvents] = useState(CONFERENCE_EVENT_NAMES);
   const [dbSearchTerm, setDbSearchTerm] = useState('');
   const[dbStatusFilter, setDbStatusFilter] = useState('All');
   
-  const[emailLoading, setEmailLoading] = useState(false);
-  const [emailMessage, setEmailMessage] = useState(null);
-  
   const [eventsOpen, setEventsOpen] = useState(false);
   const[isSidebarOpen, setIsSidebarOpen] = useState(false);
   const eventsRef = useRef(null);
   const isLoggingOut = useRef(false);
   const isFetchingDashboard = useRef(false);
+  const isFetchingDashboardDetails = useRef(false);
   const hasCompletedInitialFetch = useRef(false);
   const [attendanceRows, setAttendanceRows] = useState([]);
   const [dashboardNotice, setDashboardNotice] = useState(null);
@@ -514,7 +590,17 @@ const AdminDashboard = () => {
 
   const isUserActive = (user) => getUserStatusValue(user) === 'active';
 
+  const applyDashboardSummary = (payload) => {
+    const nextStats =
+      payload?.stats && typeof payload.stats === 'object'
+        ? payload.stats
+        : null;
+
+    setDashboardStats(nextStats);
+  };
+
   const applyDashboardSnapshot = (payload) => {
+    applyDashboardSummary(payload);
     const registrationRows = payload?.registrations || [];
 
     const attendeeRows = Array.from(
@@ -534,6 +620,7 @@ const AdminDashboard = () => {
     setAttendanceRows(attendanceData);
     setDepartments(EVENT_DEPARTMENT_ORDER);
     setEvents(CONFERENCE_EVENT_NAMES);
+    setHasDetailedData(true);
   };
 
   const restoreCachedDashboard = (noticeText) => {
@@ -554,6 +641,68 @@ const AdminDashboard = () => {
     return true;
   };
 
+  const restoreCachedDashboardSummary = (noticeText) => {
+    const cachedSummary = readAdminDashboardSummaryCache();
+    const cachedFullSnapshot = readAdminDashboardCache();
+    const source = cachedSummary?.data || cachedFullSnapshot?.data;
+    const savedAt = cachedSummary?.savedAt || cachedFullSnapshot?.savedAt || null;
+
+    if (!source?.stats) return false;
+
+    applyDashboardSummary(source);
+    const savedAtLabel = savedAt
+      ? new Date(savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : null;
+
+    setDashboardNotice({
+      type: 'warning',
+      text: savedAtLabel
+        ? `${noticeText} Showing last synced summary from ${savedAtLabel}.`
+        : `${noticeText} Showing the last synced dashboard summary.`,
+    });
+    return true;
+  };
+
+  const fetchDashboardDetails = async (token, { quiet = false, restoreOnFailure = !quiet } = {}) => {
+    if (isFetchingDashboardDetails.current) return false;
+
+    isFetchingDashboardDetails.current = true;
+
+    try {
+      const mainRes = await axios.get(`${ADMIN_API_BASE}/registrations`, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeout: 30000,
+      });
+
+      applyDashboardSnapshot(mainRes.data);
+      writeAdminDashboardCache(mainRes.data);
+      writeAdminDashboardSummaryCache({
+        stats: mainRes.data?.stats || null,
+        total: mainRes.data?.total ?? 0,
+      });
+
+      if (!quiet) {
+        setDashboardNotice(null);
+      }
+      return true;
+    } catch (error) {
+      console.error('Error fetching detailed admin data', error);
+
+      if (restoreOnFailure) {
+        const restored = restoreCachedDashboard('Detailed dashboard data refresh failed.');
+        if (!restored) {
+          setDashboardNotice({
+            type: 'warning',
+            text: 'Detailed registration data is still syncing. Please wait a moment and try again.',
+          });
+        }
+      }
+      return false;
+    } finally {
+      isFetchingDashboardDetails.current = false;
+    }
+  };
+
   const toggleUserStatus = async (user) => {
     const token = localStorage.getItem('adminToken');
     const currentStatus = getUserStatusValue(user);
@@ -571,7 +720,7 @@ const AdminDashboard = () => {
 
     try {
       const { data } = await axios.patch(
-        'https://nec.edu.in/preconf/admin/account-status',
+        `${ADMIN_API_BASE}/account-status`,
         payload,
         { headers: { Authorization: `Bearer ${token}` } }
       );
@@ -632,13 +781,17 @@ const AdminDashboard = () => {
 
       try {
         setDashboardNotice(null);
-        const mainRes = await axios.get('https://nec.edu.in/preconf/admin/registrations', {
+        const summaryRes = await axios.get(`${ADMIN_API_BASE}/dashboard-summary`, {
           headers: { Authorization: `Bearer ${token}` },
-          timeout: 12000,
+          timeout: 15000,
         });
 
-        applyDashboardSnapshot(mainRes.data);
-        writeAdminDashboardCache(mainRes.data);
+        applyDashboardSummary(summaryRes.data);
+        writeAdminDashboardSummaryCache(summaryRes.data);
+
+        if (!hasDetailedData) {
+          void fetchDashboardDetails(token, { quiet: true });
+        }
 
       } catch (error) {
         console.error("Error fetching admin data", error);
@@ -651,11 +804,27 @@ const AdminDashboard = () => {
         }
 
         const isRateLimited = Number(error?.response?.status) === 429;
-        const restored = restoreCachedDashboard(
+        const recoveredFromDetails = await fetchDashboardDetails(token, {
+          quiet: true,
+          restoreOnFailure: false,
+        });
+
+        if (recoveredFromDetails) {
+          setDashboardNotice(null);
+          return;
+        }
+
+        const restored =
+          restoreCachedDashboardSummary(
+            isRateLimited
+              ? 'Dashboard refresh is temporarily rate limited.'
+              : 'Dashboard refresh failed.'
+          ) ||
+          restoreCachedDashboard(
           isRateLimited
             ? 'Dashboard refresh is temporarily rate limited.'
             : 'Dashboard refresh failed.'
-        );
+          );
 
         if (!restored) {
           setDashboardNotice({
@@ -675,7 +844,20 @@ const AdminDashboard = () => {
     checkAuthAndFetch();
     const interval = setInterval(checkAuthAndFetch, 60000);
     return () => clearInterval(interval);
-  }, [navigate]);
+  }, [navigate, hasDetailedData]);
+
+  useEffect(() => {
+    if (activeTab === 'dashboard' || hasDetailedData) return;
+
+    const isAdmin =
+      sessionStorage.getItem('isAdmin') === 'true' ||
+      localStorage.getItem('isAdmin') === 'true';
+    const token = localStorage.getItem('adminToken');
+
+    if (!isAdmin || !token) return;
+
+    void fetchDashboardDetails(token);
+  }, [activeTab, hasDetailedData]);
 
   // Filtering Logic
   const getFilteredDataFrom = (input, options = {}) => {
@@ -769,6 +951,40 @@ const AdminDashboard = () => {
     inactive: dbStatusRows.filter(user => user.status === 'inactive').length,
   };
 
+  const reportsPagination = paginateRows(displayData, reportsPage);
+  const attendancePagination = paginateRows(attendanceDisplayData, attendancePage);
+  const dbStatusPagination = paginateRows(dbStatusDisplayData, dbStatusPage);
+
+  useEffect(() => {
+    setReportsPage(1);
+  }, [searchTerm, selectedDept, selectedStatus, selectedEventCount, selectedEvents]);
+
+  useEffect(() => {
+    setAttendancePage(1);
+  }, [searchTerm, selectedDept, selectedStatus, selectedEventCount, selectedEvents]);
+
+  useEffect(() => {
+    setDbStatusPage(1);
+  }, [dbSearchTerm, dbStatusFilter]);
+
+  useEffect(() => {
+    if (reportsPage !== reportsPagination.page) {
+      setReportsPage(reportsPagination.page);
+    }
+  }, [reportsPage, reportsPagination.page]);
+
+  useEffect(() => {
+    if (attendancePage !== attendancePagination.page) {
+      setAttendancePage(attendancePagination.page);
+    }
+  }, [attendancePage, attendancePagination.page]);
+
+  useEffect(() => {
+    if (dbStatusPage !== dbStatusPagination.page) {
+      setDbStatusPage(dbStatusPagination.page);
+    }
+  }, [dbStatusPage, dbStatusPagination.page]);
+
   // Actions
   const handleAttendanceToggle = (userId, day) => {
     const updatedAttendees = attendanceRows.map(att => {
@@ -790,7 +1006,7 @@ const AdminDashboard = () => {
         registrationId: u._id,
         attendance: u.attendance || { day1: false, day2: false, day3: false }
       }));
-      await axios.post('https://nec.edu.in/preconf/admin/attendance/bulk',
+      await axios.post(`${ADMIN_API_BASE}/attendance/bulk`,
         { updates },
         { headers: { Authorization: `Bearer ${token}` } }
       );
@@ -871,31 +1087,6 @@ const AdminDashboard = () => {
     XLSX.writeFile(workbook, `NEC_Analytics_${exportedAt.toISOString().split('T')[0]}.xlsx`);
   };
 
-  const handleSendPaymentReminders = async () => {
-    try {
-      setEmailLoading(true);
-      setEmailMessage(null);
-      const token = localStorage.getItem('adminToken');
-      const response = await axios.post(
-        'https://nec.edu.in/preconf/admin/send-payment-reminders',
-        {},
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      const sent = Number(response?.data?.emailsSent || 0);
-      const errors = Number(response?.data?.errorsCount || 0);
-      setEmailMessage({
-        type: errors > 0 ? 'error' : 'success',
-        text: errors > 0
-          ? `Sent ${sent} reminder emails, ${errors} failed.`
-          : `Sent ${sent} reminder emails.`
-      });
-    } catch (error) {
-      setEmailMessage({ type: 'error', text: 'Failed to send emails.' });
-    } finally {
-      setEmailLoading(false);
-    }
-  };
-
   const handleLogout = async () => {
     isLoggingOut.current = true;
     await logout();
@@ -910,12 +1101,17 @@ const AdminDashboard = () => {
   const totalRevenue = activePaidRows.reduce((sum, user) => sum + Number(user.paymentAmount || 0), 0);
   const paidCount = activePaidRows.length;
   const pendingPayment = activeAttendeeRows.filter(user => user.paymentStatus === 'Pending').length;
-  const statsUnavailable = attendees.length === 0 && dashboardNotice?.type === 'error';
-  const totalUsersDisplay = statsUnavailable ? 'N/A' : totalUsersCount;
-  const activeUsersDisplay = statsUnavailable ? 'N/A' : activeUsersCount;
-  const paidCountDisplay = statsUnavailable ? 'N/A' : paidCount;
-  const pendingPaymentDisplay = statsUnavailable ? 'N/A' : pendingPayment;
-  const totalRevenueDisplay = statsUnavailable ? 'N/A' : formatInr(totalRevenue);
+  const totalUsersValue = dashboardStats?.totalUsers ?? totalUsersCount;
+  const activeUsersValue = dashboardStats?.activeUsers ?? dashboardStats?.activeNow ?? activeUsersCount;
+  const paidCountValue = hasDetailedData
+    ? paidCount
+    : (dashboardStats?.registered ?? paidCount);
+  const totalRevenueValue = dashboardStats?.totalRevenue ?? totalRevenue;
+  const statsUnavailable = !dashboardStats && dashboardNotice?.type === 'error';
+  const totalUsersDisplay = statsUnavailable ? 'N/A' : totalUsersValue;
+  const activeUsersDisplay = statsUnavailable ? 'N/A' : activeUsersValue;
+  const paidCountDisplay = statsUnavailable ? 'N/A' : paidCountValue;
+  const totalRevenueDisplay = statsUnavailable ? 'N/A' : formatInr(totalRevenueValue);
 
   if (loading) {
     return (
@@ -1015,12 +1211,6 @@ const AdminDashboard = () => {
             {/* DASHBOARD TAB */}
             {activeTab === 'dashboard' && (
               <div className="w-full max-w-full overflow-x-hidden">
-                {emailMessage && (
-                  <div className={`p-4 rounded-lg border ${emailMessage.type === 'success' ? 'bg-green-500/10 border-green-500/30 text-green-400' : 'bg-red-500/10 border-red-500/30 text-red-400'}`}>
-                    <p className="text-sm font-bold">{emailMessage.text}</p>
-                  </div>
-                )}
-
                 <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 [&>*:nth-child(4)]:hidden [&>*:nth-child(5)]:hidden">
                   <StatCard icon={<Users className="w-6 h-6" />} label="Total Users" value={totalUsersDisplay} color="blue" />
                   <StatCard icon={<Eye className="w-6 h-6" />} label="Active Users" value={activeUsersDisplay} color="green" />
@@ -1030,24 +1220,6 @@ const AdminDashboard = () => {
                   <StatCard icon={<DollarSign className="w-6 h-6" />} label="Revenue" value={totalRevenueDisplay} color="purple" />
                 </div>
 
-                <div className="bg-[#130720]/80 backdrop-blur-xl border border-purple-500/20 p-6 rounded-2xl shadow-2xl">
-                  <h3 className="text-lg font-bold mb-4 flex items-center gap-2">
-                    <Mail className="text-blue-400" size={24} />
-                    Send Payment Reminders
-                  </h3>
-                  <div className="flex flex-col md:flex-row gap-4 items-start md:items-center">
-                    <p className="text-gray-300 text-sm flex-1">
-                      Send email reminders to {pendingPaymentDisplay} users with pending payments to complete their registration.
-                    </p>
-                    <button
-                      onClick={handleSendPaymentReminders}
-                      disabled={emailLoading || statsUnavailable || pendingPayment === 0}
-                      className="flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-600 disabled:cursor-not-allowed text-white font-bold px-6 py-2.5 rounded-lg shadow-lg transition-all whitespace-nowrap w-full md:w-auto"
-                    >
-                      {emailLoading ? <><Loader2 size={16} className="animate-spin" /> Sending...</> : <><Mail size={16} /> Send Reminders</>}
-                    </button>
-                  </div>
-                </div>
               </div>
             )}
 
@@ -1162,7 +1334,7 @@ const AdminDashboard = () => {
                         </tr>
                       </thead>
                       <tbody className="bg-[#0a0412]/80">
-                        {dbStatusDisplayData.map((user, idx) => (
+                        {dbStatusPagination.rows.map((user, idx) => (
                           <tr
                             key={`${user._id || user.email || 'status'}-${idx}`}
                             className="border-b border-purple-500/10 hover:bg-white/5 transition-colors"
@@ -1239,6 +1411,11 @@ const AdminDashboard = () => {
                     </table>
                     </div>
                   </div>
+                  <PaginationControls
+                    pagination={dbStatusPagination}
+                    onPageChange={setDbStatusPage}
+                    noun="records"
+                  />
                   {dbStatusDisplayData.length === 0 && (
                     <div className="text-center py-10 text-gray-500 italic border border-purple-500/30 rounded-lg mt-2">No records match the current filters.</div>
                   )}
@@ -1427,7 +1604,7 @@ const AdminDashboard = () => {
                         </tr>
                       </thead>
                       <tbody>
-                        {displayData.map((user, idx) => {
+                        {reportsPagination.rows.map((user, idx) => {
                           const eventCount = user.selectedEvents?.length || 0;
                           return (
                             <tr
@@ -1493,6 +1670,11 @@ const AdminDashboard = () => {
                       </tbody>
                     </table>
                   </div>
+                  <PaginationControls
+                    pagination={reportsPagination}
+                    onPageChange={setReportsPage}
+                    noun="registrations"
+                  />
                   
                   {displayData.length === 0 && (
                       <div className="text-center py-10 text-gray-500 italic border border-purple-500/30 rounded-lg mt-2">No registrations found matching the current filters.</div>
@@ -1547,7 +1729,7 @@ const AdminDashboard = () => {
                         </tr>
                       </thead>
                       <tbody>
-                        {attendanceDisplayData.map((user, idx) => (
+                        {attendancePagination.rows.map((user, idx) => (
                           <tr key={idx} className="border-b border-purple-500/10 hover:bg-purple-500/5 transition-colors">
                             <td className="py-3 px-4">
                               <div className="font-medium text-white">{user.name}</div>
@@ -1575,6 +1757,11 @@ const AdminDashboard = () => {
                       </tbody>
                     </table>
                   </div>
+                  <PaginationControls
+                    pagination={attendancePagination}
+                    onPageChange={setAttendancePage}
+                    noun="attendees"
+                  />
                   {attendanceDisplayData.length === 0 && (
                       <div className="text-center py-10 text-gray-500 border border-purple-500/30 rounded-lg mt-2">No attendees match your search.</div>
                   )}

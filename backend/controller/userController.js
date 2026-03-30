@@ -5,6 +5,7 @@ const { sequelize } = require("../model");
 const { Op } = require("sequelize");
 const { invalidateDashboardSnapshotCache } = require("../service/adminDashboardService");
 const { buildUserProfileSnapshot } = require("../service/userProfileService");
+const { runInBackground } = require("../service/backgroundTaskService");
 const {
   createPaymentBillArtifactsFromProfile,
   findMatchingHistoryItem,
@@ -26,11 +27,13 @@ const normalizeEvents = (events) => {
 exports.notifyAddToCart = async (req, res) => {
   try {
     const { email, eventName, userName } = req.body;
-    await sendCartChangeEmail(
-      { name: userName || "Participant", email },
-      "cart_add",
-      eventName || "Selected Event"
-    );
+    runInBackground("cart-add-email", async () => {
+      await sendCartChangeEmail(
+        { name: userName || "Participant", email },
+        "cart_add",
+        eventName || "Selected Event"
+      );
+    });
     res.status(200).json({ message: "Notification sent" });
   } catch (error) {
     console.error("Add Cart Email Error:", error);
@@ -42,11 +45,13 @@ exports.notifyAddToCart = async (req, res) => {
 exports.notifyRemoveFromCart = async (req, res) => {
   try {
     const { email, eventName, userName } = req.body;
-    await sendCartChangeEmail(
-      { name: userName || "Participant", email },
-      "cart_remove",
-      eventName || "Selected Event"
-    );
+    runInBackground("cart-remove-email", async () => {
+      await sendCartChangeEmail(
+        { name: userName || "Participant", email },
+        "cart_remove",
+        eventName || "Selected Event"
+      );
+    });
     res.status(200).json({ message: "Notification sent" });
   } catch (error) {
     console.error("Remove Cart Email Error:", error);
@@ -241,7 +246,7 @@ exports.downloadProfileBill = async (req, res) => {
       return res.status(404).json({ message: "Bill record not found" });
     }
 
-    if (String(historyItem.status || "").toLowerCase() !== "paid" || Number(historyItem.amount || 0) <= 0) {
+    if (String(historyItem.status || "").toLowerCase() !== "paid") {
       return res.status(400).json({ message: "Bill is available only for completed payments" });
     }
 

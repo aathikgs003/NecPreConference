@@ -20,9 +20,16 @@ jest.mock('../service/adminDashboardService', () => ({
   invalidateDashboardSnapshotCache: jest.fn(),
 }));
 
+jest.mock('../service/paidRegistrationConfirmationService', () => ({
+  sendPaidRegistrationConfirmation: jest.fn().mockResolvedValue({ sent: true, skipped: false }),
+}));
+
 const Registration = require('../model/Registration');
 const User = require('../model/User');
 const { paymentModel } = require('../model/paymentModel');
+const {
+  sendPaidRegistrationConfirmation,
+} = require('../service/paidRegistrationConfirmationService');
 const regController = require('../controller/regController');
 
 const app = express();
@@ -38,13 +45,18 @@ describe('regController', () => {
     const userRecord = {
       id: 'user-1',
       email: 'alice@example.com',
+      participantId: 'PID1001',
       registeredEvents: [],
       update: jest.fn().mockResolvedValue(true),
     };
 
     User.findOne.mockResolvedValue(userRecord);
     Registration.findAll.mockResolvedValue([]);
-    Registration.create.mockResolvedValue({ id: 'reg1' });
+    Registration.create.mockResolvedValue({
+      id: 'reg1',
+      payment: {},
+      update: jest.fn().mockResolvedValue(true),
+    });
     paymentModel.getLatestPaidPaymentByUser.mockImplementation((lookupKey, cb) =>
       cb(null, { transactionId: 'txn-paid-1' })
     );
@@ -76,7 +88,19 @@ describe('regController', () => {
     expect(userRecord.update).toHaveBeenCalledWith({
       registeredEvents: ['AI Workshop'],
     });
+    expect(sendPaidRegistrationConfirmation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        email: 'alice@example.com',
+        orderId: null,
+        paymentId: 'txn-paid-1',
+        transactionId: 'txn-paid-1',
+        amount: 300,
+        currency: 'INR',
+        events: ['AI Workshop'],
+      })
+    );
     expect(res.body.registrationId).toBe('reg1');
+    expect(res.body.confirmationEmailSent).toBe(true);
   });
 
   test('should update an existing pending registration and normalize event names', async () => {

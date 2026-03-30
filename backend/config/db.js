@@ -13,26 +13,25 @@ dotenv.config();
 // create Sequelize instance
 const sequelize = new Sequelize(
     process.env.DB_NAME || 'necpreconference',
-    process.env.DB_USER || 'neclms',
-    process.env.DB_PASS || 'NecWeb@2025~',
+    process.env.DB_USER || 'root',
+    process.env.DB_PASS !== undefined ? process.env.DB_PASS : '',
     {
         host: process.env.DB_HOST || 'localhost',
         port: process.env.DB_PORT || 3306,
         dialect: 'mysql',
-            logging: false, // disable verbose logging
-            define: {
-                // automatically add createdAt/updatedAt fields
-                timestamps: true
-            }
+        logging: false,
+        define: {
+            timestamps: true
         }
+    }
 );
 
 // raw connection pool for legacy queries (payments, etc.)
 const db = mysql.createPool({
     host: process.env.DB_HOST || 'localhost',
     port: process.env.DB_PORT || 3306,
-    user: process.env.DB_USER || 'neclms',
-    password: process.env.DB_PASS || 'NecWeb@2025~',
+    user: process.env.DB_USER || 'root',
+    password: process.env.DB_PASS !== undefined ? process.env.DB_PASS : '',
     database: process.env.DB_NAME || 'necpreconference',
     waitForConnections: true,
     connectionLimit: parseInt(process.env.DB_POOL_MAX, 10) || 20,

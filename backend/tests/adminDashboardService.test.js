@@ -22,6 +22,7 @@ const User = require("../model/User");
 const Registration = require("../model/Registration");
 const { paymentModel } = require("../model/paymentModel");
 const {
+  buildDashboardSummary,
   buildDashboardSnapshot,
   invalidateDashboardSnapshotCache,
   CONFERENCE_EVENT_NAMES,
@@ -205,6 +206,121 @@ describe("adminDashboardService", () => {
       paid: 0,
       pending: 0,
       revenue: 0,
+    });
+  });
+
+  test("buildDashboardSnapshot can skip analytics and transactions for the lighter dashboard endpoint", async () => {
+    User.findAll.mockResolvedValue([
+      {
+        id: "user-1",
+        name: "Arun Kumar",
+        email: "arun@example.com",
+        participantId: "PID3001",
+        phone: "9000000011",
+        department: "IT",
+        year: "III",
+        college: "National Engineering College",
+        role: "Student",
+        isAdmin: false,
+        accountStatus: "active",
+        createdAt: "2026-03-18T08:00:00.000Z",
+        lastLogin: "2026-03-18T08:15:00.000Z",
+      },
+    ]);
+
+    Registration.findAll.mockResolvedValue([
+      {
+        id: "reg-1",
+        userId: "user-1",
+        contactEmail: "arun@example.com",
+        selectedEvents: ["Predictive Analytics Using Machine Learning in IoT"],
+        status: "Pending",
+        payment: {
+          amount: 300,
+          paymentStatus: "Pending",
+        },
+        attendance: {},
+        registeredOn: "2026-03-18T08:30:00.000Z",
+        createdAt: "2026-03-18T08:30:00.000Z",
+        updatedAt: "2026-03-18T08:45:00.000Z",
+      },
+    ]);
+
+    paymentModel.getDashboardPayments.mockImplementation((callback) => callback(null, []));
+
+    const snapshot = await buildDashboardSnapshot(
+      {},
+      { includeAnalytics: false, includeTransactions: false }
+    );
+
+    expect(snapshot.transactions).toEqual([]);
+    expect(snapshot.departmentAnalytics).toBeUndefined();
+    expect(snapshot.eventAnalytics).toBeUndefined();
+    expect(snapshot.registrations).toHaveLength(1);
+  });
+
+  test("buildDashboardSummary returns fast stats without building the full dashboard payload", async () => {
+    User.findAll.mockResolvedValue([
+      {
+        id: "user-1",
+        email: "paid@example.com",
+        role: "Student",
+        isAdmin: false,
+        accountStatus: "active",
+        lastLogin: new Date().toISOString(),
+      },
+      {
+        id: "user-2",
+        email: "pending@example.com",
+        role: "Student",
+        isAdmin: false,
+        accountStatus: "inactive",
+        lastLogin: "2026-03-18T08:15:00.000Z",
+      },
+    ]);
+
+    Registration.findAll.mockResolvedValue([
+      {
+        id: "reg-1",
+        userId: "user-1",
+        contactEmail: "paid@example.com",
+        status: "Paid",
+        payment: {
+          amount: 300,
+          paymentStatus: "Paid",
+        },
+        createdAt: "2026-03-18T08:30:00.000Z",
+        updatedAt: "2026-03-18T08:45:00.000Z",
+      },
+      {
+        id: "reg-2",
+        userId: "user-2",
+        contactEmail: "pending@example.com",
+        status: "Pending",
+        payment: {
+          amount: 300,
+          paymentStatus: "Pending",
+        },
+        createdAt: "2026-03-18T08:30:00.000Z",
+        updatedAt: "2026-03-18T08:45:00.000Z",
+      },
+    ]);
+
+    paymentModel.getDashboardPayments.mockImplementation((callback) => callback(null, []));
+
+    const summary = await buildDashboardSummary({});
+
+    expect(summary).toEqual({
+      stats: {
+        totalUsers: 2,
+        activeNow: 1,
+        activeUsers: 1,
+        registered: 1,
+        pendingPayment: 1,
+        paymentFailed: 0,
+        totalRevenue: 300,
+      },
+      total: 2,
     });
   });
 });

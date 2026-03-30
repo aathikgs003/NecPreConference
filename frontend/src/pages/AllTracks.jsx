@@ -74,10 +74,10 @@ const workshopData = [
     title: "Digital Fabrication 4.0: Smart Manufacturing",
     shortDesc: "Data-driven manufacturing workflow aligned with Industry 4.0.",
     color: "from-red-500 to-rose-600",
-    date: "March 14, 2026",
+    date: "March 25, 2026",
     time: "2:00 PM - 5:00 PM",
-    start: "2026-03-14T14:0:00",
-    end: "2026-03-14T17:00:00",
+    start: "2026-03-25T14:0:00",
+    end: "2026-03-25T17:00:00",
     resourcePersons: [
       { name: "Dr. K. Thoufiq Mohammed", designation: "Additive Manufacturing Expert", image: profileImage("Dr.K.Thoufiq Mohammed.webp"), linkedin: "https://www.linkedin.com/in/dr-k-thoufiq-mohammed-1207b1156" }
     ],
@@ -94,10 +94,10 @@ const workshopData = [
     title: "CAD to Cut: Wirecut EDM Workshop",
     shortDesc: "Bridge the gap between digital design and precision manufacturing.",
     color: "from-red-400 to-orange-500",
-    date: "March 14, 2026",
+    date: "March 25, 2026",
     time: "11:30 AM - 01:00 PM",
-    start: "2026-03-14T11:30:00",
-    end: "2026-03-14T13:00:00",
+    start: "2026-03-25T11:30:00",
+    end: "2026-03-25T13:00:00",
     
     resourcePersons: [
       { name: "Dr. I. Sankar", designation: "Precision Engineering Expert", image: profileImage("Dr.I.Sankar.webp"), linkedin: "https://www.linkedin.com/in/dr-i-sankar-4496a7134" }

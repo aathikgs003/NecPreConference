@@ -153,6 +153,13 @@ const getRefundDetails = async (refundId) => {
 
 // Check if payment is captured
 const isPaymentCaptured = async (paymentId) => {
+  if (!paymentId) {
+    return {
+      captured: false,
+      error: "payment_id_missing",
+    };
+  }
+
   try {
     const payment = await getRazorpayInstance().payments.fetch(paymentId);
     return {

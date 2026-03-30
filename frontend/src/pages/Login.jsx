@@ -7,6 +7,35 @@ import { Mail, Lock, ArrowRight, ArrowLeft, UserCircle, AlertCircle } from 'luci
 import { motion } from 'framer-motion';
 import Particle from '../components/Particle';
 
+const PRIMARY_ADMIN_EMAIL = 'admin@gmail.com';
+const ADMIN_EMAILS = new Set([
+  PRIMARY_ADMIN_EMAIL,
+  'admincse@gmail.com',
+  'adminece@gmail.com',
+  'admineee@gmail.com',
+  'adminmech@gmail.com',
+  'adminit@gmail.com',
+  'adminaids@gmail.com',
+  'admincivil@gmail.com',
+  'adminsh@gmail.com',
+]);
+
+const isConfiguredAdminEmail = (email) =>
+  ADMIN_EMAILS.has(String(email || '').trim().toLowerCase());
+
+const resolveAdminLoginPayload = (formData) => {
+  const normalizedEmail = String(formData?.email || '').trim().toLowerCase();
+
+  if (!isConfiguredAdminEmail(normalizedEmail)) {
+    return { ...formData, email: normalizedEmail };
+  }
+
+  return {
+    ...formData,
+    email: PRIMARY_ADMIN_EMAIL,
+  };
+};
+
 const Login = () => {
   const [formData, setFormData] = useState({ email: '', password: '' });
   const [error, setError] = useState('');
@@ -17,7 +46,10 @@ const Login = () => {
   // Redirect if already logged in
   useEffect(() => {
     if (user) {
-      if (sessionStorage.getItem('isAdmin') === 'true') {
+      if (
+        sessionStorage.getItem('isAdmin') === 'true' ||
+        isConfiguredAdminEmail(user?.email)
+      ) {
         navigate('/admin/dashboard');
       } else {
         navigate('/dashboard');
@@ -35,37 +67,45 @@ const Login = () => {
     e.preventDefault();
     setLoading(true);
     setError('');
+    const normalizedEmail = String(formData.email || '').trim().toLowerCase();
+    const normalizedFormData = { ...formData, email: normalizedEmail };
+    const isConfiguredAdmin = isConfiguredAdminEmail(normalizedEmail);
 
-    // --- 1. ADMIN LOGIN CHECK (Hardcoded) ---
-    if (formData.email === 'admin@gmail.com' && formData.password === 'necadmin123') {
-      try {
-        const { data } = await axios.post('https://nec.edu.in/preconf/auth/admin-login', formData);
-        // Persist admin token and mark admin session
+    // Clear any stale admin session before handling a fresh login attempt.
+    try {
+      sessionStorage.removeItem('isAdmin');
+      localStorage.removeItem('isAdmin');
+      localStorage.removeItem('adminToken');
+
+      if (isConfiguredAdmin) {
+        const { data } = await axios.post(
+          `${import.meta.env.VITE_API_BASE_URL}/auth/admin-login`,
+          resolveAdminLoginPayload(normalizedFormData)
+        );
+
         localStorage.setItem('adminToken', data.token);
         localStorage.setItem('isAdmin', 'true');
         sessionStorage.setItem('isAdmin', 'true');
         login(data.result, data.token);
         navigate('/admin/dashboard');
         return;
-      } catch (err) {
-        setError(err.response?.data?.message || 'Admin login failed');
-        setLoading(false);
+      }
+
+      const { data } = await axios.post(`${import.meta.env.VITE_API_BASE_URL}/auth/login`, normalizedFormData);
+      const isAdminUser =
+        data?.result?.isAdmin === true ||
+        String(data?.result?.role || '').toLowerCase() === 'admin';
+      
+      login(data.result, data.token);
+
+      if (isAdminUser) {
+        localStorage.setItem('adminToken', data.token);
+        localStorage.setItem('isAdmin', 'true');
+        sessionStorage.setItem('isAdmin', 'true');
+        navigate('/admin/dashboard');
         return;
       }
-    }
 
-    // --- 2. STANDARD USER LOGIN (API) ---
-    try {
-      // Ensure admin flag is cleared for normal users
-      sessionStorage.removeItem('isAdmin');
-      localStorage.removeItem('isAdmin');
-
-      const { data } = await axios.post('https://nec.edu.in/preconf/auth/login', formData);
-      
-      // Update Context with API response
-      // Assuming API returns { result: { userData }, token: "..." }
-      login(data.result, data.token);
-      // Track login event (best-effort)
       try { trackLogin({ name: data.result.name, email: data.result.email }, data.token); } catch(_) {}
       navigate('/dashboard'); 
     } catch (err) {

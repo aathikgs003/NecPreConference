@@ -10,6 +10,7 @@ const {
     normalizeAccountStatus
 } = require('../service/accountStatusService');
 const {
+    buildDashboardSummary,
     buildDashboardSnapshot,
     invalidateDashboardSnapshotCache,
     canonicalPaymentStatus: snapshotPaymentStatus,
@@ -133,7 +134,20 @@ const normalizeSelectedEvents = (events) => {
 // --- 1. Get All Registrations (Dashboard Main Data) ---
 const getAllRegistrations = async (req, res) => {
     try {
-        const snapshot = await buildDashboardSnapshot(req.query || {});
+        const summaryOnly = ['1', 'true', 'yes'].includes(
+            String(req.query?.summaryOnly || '').trim().toLowerCase()
+        );
+
+        if (summaryOnly) {
+            const summary = await buildDashboardSummary(req.query || {});
+            return res.status(200).json(summary);
+        }
+
+        const snapshot = await buildDashboardSnapshot(req.query || {}, {
+            includeAnalytics: false,
+            includeTransactions: false
+        });
+
         const requestedStatus = String(req.query?.status || 'All');
         const registrations =
             requestedStatus !== 'All'
@@ -438,6 +452,16 @@ const getAllRegistrations = async (req, res) => {
     }
 };
 
+const getDashboardSummary = async (req, res) => {
+    try {
+        const summary = await buildDashboardSummary(req.query || {});
+        return res.status(200).json(summary);
+    } catch (error) {
+        console.error("Error loading dashboard summary:", error);
+        return res.status(500).json({ error: "Failed to load dashboard summary" });
+    }
+};
+
 const buildAttendanceRegistrationWhere = (registration) => {
     const contactEmail = String(registration?.contactEmail || '').trim();
     const normalizedEmail = contactEmail.toLowerCase();
@@ -589,7 +613,7 @@ const getActiveUsers = async (req, res) => {
 // --- 4. Analytics (Department) ---
 const getDepartmentAnalytics = async (req, res) => {
     try {
-        const snapshot = await buildDashboardSnapshot();
+        const snapshot = await buildDashboardSnapshot({}, { includeTransactions: false });
         return res.status(200).json(snapshot.departmentAnalytics);
 
         const users = await UserData.findAll({ raw: true });
@@ -667,7 +691,7 @@ const getDepartmentAnalytics = async (req, res) => {
 // --- 5. Analytics (Events) ---
 const getEventAnalytics = async (req, res) => {
   try {
-    const snapshot = await buildDashboardSnapshot();
+    const snapshot = await buildDashboardSnapshot({}, { includeTransactions: false });
     return res.status(200).json(snapshot.eventAnalytics);
 
     // Fetch only required fields (FASTER)
@@ -1375,7 +1399,7 @@ const getEventAnalytics = async (req, res) => {
 // --- 6. Events List ---
 const getAllEvents = async (req, res) => {
     try {
-        const snapshot = await buildDashboardSnapshot();
+        const snapshot = await buildDashboardSnapshot({}, { includeTransactions: false });
         const eventSet = new Set();
         snapshot.registrations.forEach((registration) =>
             normalizeDashboardSelectedEvents(registration.selectedEvents).forEach((eventName) =>
@@ -1681,6 +1705,7 @@ const verifyQrScan = async (req, res) => {
 
 module.exports = { 
     getAllRegistrations, 
+    getDashboardSummary,
 
     updateAccountStatus,
     markAttendance, 
@@ -1975,6 +2000,7 @@ const verifyQrScan = async (req, res) => {
 
 module.exports = { 
     getAllRegistrations, 
+    getDashboardSummary,
     updateAccountStatus,
     markAttendance, 
     markAttendanceBulk,

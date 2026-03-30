@@ -1,6 +1,18 @@
 const { paymentModel } = require("../model/paymentModel.js");
 const { isPaymentCaptured } = require("./razorpayService.js");
 
+const normalizeGatewayId = (value) => {
+  const normalized = String(value || "").trim();
+  if (!normalized) return "";
+
+  const lowered = normalized.toLowerCase();
+  if (["null", "undefined", "-", "na", "n/a"].includes(lowered)) {
+    return "";
+  }
+
+  return normalized;
+};
+
 // Check and update pending payments
 const checkPendingPayments = async () => {
   console.log("Running pending payment check...");
@@ -27,18 +39,29 @@ const checkPendingPayments = async () => {
       
       for (const payment of payments) {
         try {
-          if (payment.razorpayOrderId) {
-            const result = await isPaymentCaptured(payment.razorpayPaymentId);
-            if (result.captured) {
-              paymentModel.updatePaymentStatus(
-                payment.razorpayOrderId,
-                "Paid",
-                payment.razorpayPaymentId,
-                payment.razorpayPaymentId,
-                () => {} // ignore callback errors here
-              );
-              console.log(`Payment ${payment.razorpayOrderId} marked Paid by scheduler`);
-            }
+          const orderId = normalizeGatewayId(payment.razorpayOrderId);
+          if (!orderId) {
+            continue;
+          }
+
+          const paymentId = normalizeGatewayId(payment.razorpayPaymentId);
+          if (!paymentId) {
+            console.log(
+              `Skipping scheduler verification for ${orderId}: payment ID not available yet`
+            );
+            continue;
+          }
+
+          const result = await isPaymentCaptured(paymentId);
+          if (result.captured) {
+            paymentModel.updatePaymentStatus(
+              orderId,
+              "Paid",
+              paymentId,
+              paymentId,
+              () => {} // ignore callback errors here
+            );
+            console.log(`Payment ${orderId} marked Paid by scheduler`);
           }
         } catch (error) {
           console.error(`Error checking payment ${payment.razorpayOrderId}:`, error);
@@ -73,14 +96,17 @@ const cleanupExpiredOrders = async () => {
       console.log(`Found ${payments.length} expired orders to cleanup`);
       
       for (const payment of payments) {
+        const orderId = normalizeGatewayId(payment.razorpayOrderId);
+        if (!orderId) continue;
+
         paymentModel.updatePaymentStatus(
-          payment.razorpayOrderId,
+          orderId,
           'Failed',
           null,
           null,
           () => {}
         );
-        console.log(`Payment ${payment.razorpayOrderId} expired by scheduler`);
+        console.log(`Payment ${orderId} expired by scheduler`);
       }
     });
   } catch (error) {

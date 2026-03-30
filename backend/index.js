@@ -4,7 +4,7 @@ const cors = require('cors');
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 const { connectDB } = require('./config/db');
-const { getClientIpKey } = require('./service/requestIdentityService');
+const { getClientIpKey, getAuthRateLimitKey } = require('./service/requestIdentityService');
 // ensure models and associations are registered
 require('./model');
 
@@ -61,10 +61,15 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(cors({
 
-    origin: 'https://nec.edu.in',
+    origin: 'http://localhost:5173',
     credentials: true
 }));
-app.use(express.json({ limit: '200mb' })); 
+app.use(express.json({
+  limit: '200mb',
+  verify: (req, res, buf) => {
+    req.rawBody = buf?.length ? buf.toString('utf8') : '';
+  },
+})); 
 app.use(express.urlencoded({ limit: '200mb', extended: true }));
 app.use(helmet());
 
@@ -106,7 +111,7 @@ const authLimiter = rateLimit({
   limit: Number(process.env.AUTH_RATE_LIMIT_MAX || 25),
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: getClientIpKey,
+  keyGenerator: getAuthRateLimitKey,
   handler: createRateLimitHandler("auth"),
 });
 
@@ -118,7 +123,9 @@ const strictPostLimiter = rateLimit({
   legacyHeaders: false,
   keyGenerator: getClientIpKey,
   handler: createRateLimitHandler("writes"),
-  skip: (req) => ['GET', 'HEAD', 'OPTIONS'].includes(req.method),
+  skip: (req) =>
+    ['GET', 'HEAD', 'OPTIONS'].includes(req.method) ||
+    req.path === '/webhook',
 });
 
 app.get("/preconf/hello", async(req, res) => {

@@ -8,11 +8,158 @@ require("dotenv").config();
 
 const transporter = nodemailer.createTransport({
   service: "Gmail",
+  pool: true,
+  maxConnections: Number(process.env.EMAIL_POOL_CONNECTIONS || 5),
+  maxMessages: Number(process.env.EMAIL_POOL_MESSAGES || 100),
   auth: {
     user: process.env.EMAIL_USER,
     pass: process.env.EMAIL_PASS,
   },
 });
+
+const TRUE_ENV_VALUES = new Set(["1", "true", "yes", "on"]);
+const FALSE_ENV_VALUES = new Set(["0", "false", "no", "off"]);
+const EMAIL_NOTICE_INTERVAL_MS = 5 * 60 * 1000;
+const EMAIL_QUOTA_PATTERN = /daily user sending limit exceeded|5\.4\.5/i;
+const EMAIL_CATEGORY_DISABLE_ENV = Object.freeze({
+  welcome: "EMAIL_DISABLE_WELCOME",
+  login_alert: "EMAIL_DISABLE_LOGIN_ALERT",
+  password_reset: "EMAIL_DISABLE_PASSWORD_RESET",
+  payment_confirmation: "EMAIL_DISABLE_PAYMENT_CONFIRMATION",
+  cart_change: "EMAIL_DISABLE_CART_CHANGE",
+  registration_reminder: "EMAIL_DISABLE_REGISTRATION_REMINDER",
+  failed_payment: "EMAIL_DISABLE_FAILED_PAYMENT",
+  admin_notification: "EMAIL_DISABLE_ADMIN_NOTIFICATION",
+  generic: "EMAIL_DISABLE_GENERIC_EMAIL",
+});
+
+let emailPauseUntil = 0;
+let emailPauseReason = "";
+const emailNoticeState = new Map();
+
+const readBooleanEnv = (name, defaultValue) => {
+  const rawValue = process.env[name];
+  if (rawValue === undefined || rawValue === null || rawValue === "") {
+    return defaultValue;
+  }
+
+  const normalized = String(rawValue).trim().toLowerCase();
+  if (TRUE_ENV_VALUES.has(normalized)) return true;
+  if (FALSE_ENV_VALUES.has(normalized)) return false;
+  return defaultValue;
+};
+
+const getConfiguredEmailPauseMs = () =>
+  Math.max(Number(process.env.EMAIL_QUOTA_PAUSE_MS || 12 * 60 * 60 * 1000), 60 * 1000);
+
+const logEmailNotice = (
+  key,
+  message,
+  level = "warn",
+  intervalMs = EMAIL_NOTICE_INTERVAL_MS
+) => {
+  const now = Date.now();
+  const lastLoggedAt = emailNoticeState.get(key) || 0;
+  if (now - lastLoggedAt < intervalMs) return;
+
+  emailNoticeState.set(key, now);
+  const logger =
+    typeof console[level] === "function" ? console[level].bind(console) : console.warn.bind(console);
+  logger(message);
+};
+
+const isEmailSendingEnabled = () => readBooleanEnv("EMAIL_ENABLED", false);
+
+const isEmailCategoryEnabled = (category) => {
+  const envName = EMAIL_CATEGORY_DISABLE_ENV[category];
+  return envName ? !readBooleanEnv(envName, false) : true;
+};
+
+const isEmailQuotaExceededError = (error) =>
+  EMAIL_QUOTA_PATTERN.test(String(error?.message || error || ""));
+
+const isEmailPaused = () => Date.now() < emailPauseUntil;
+
+const pauseEmailSending = (error, failureLabel) => {
+  if (!readBooleanEnv("EMAIL_PAUSE_ON_QUOTA_EXCEEDED", true)) return;
+
+  const pauseMs = getConfiguredEmailPauseMs();
+  emailPauseUntil = Math.max(emailPauseUntil, Date.now() + pauseMs);
+  emailPauseReason = String(error?.message || error || "quota_exceeded");
+
+  logEmailNotice(
+    `email_pause:${failureLabel}`,
+    `[Email] Pausing outgoing emails for ${Math.ceil(
+      pauseMs / 60000
+    )} minute(s) after ${failureLabel}: ${emailPauseReason}`,
+    "warn",
+    60 * 1000
+  );
+};
+
+const shouldSkipEmail = ({ category, to, failureLabel }) => {
+  if (!to) return true;
+
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    logEmailNotice(
+      "email_config_missing",
+      "[Email] EMAIL_USER or EMAIL_PASS is not configured. Skipping outgoing emails."
+    );
+    return true;
+  }
+
+  if (!isEmailSendingEnabled()) {
+    logEmailNotice(
+      "email_globally_disabled",
+      "[Email] EMAIL_ENABLED=false. Skipping outgoing emails."
+    );
+    return true;
+  }
+
+  if (!isEmailCategoryEnabled(category)) {
+    logEmailNotice(
+      `email_category_disabled:${category}`,
+      `[Email] ${category} emails disabled via environment flag.`
+    );
+    return true;
+  }
+
+  if (isEmailPaused()) {
+    const remainingMinutes = Math.max(1, Math.ceil((emailPauseUntil - Date.now()) / 60000));
+    logEmailNotice(
+      `email_paused:${category}`,
+      `[Email] Skipping ${failureLabel} because outgoing emails are paused for ${remainingMinutes} more minute(s). Last failure: ${emailPauseReason}`
+    );
+    return true;
+  }
+
+  return false;
+};
+
+const sendMailWithPolicy = async ({
+  category = "generic",
+  mailOptions,
+  failureLabel,
+  successMessage = "",
+}) => {
+  if (shouldSkipEmail({ category, to: mailOptions?.to, failureLabel })) {
+    return false;
+  }
+
+  try {
+    await transporter.sendMail(mailOptions);
+    if (successMessage) {
+      console.log(successMessage);
+    }
+    return true;
+  } catch (error) {
+    if (isEmailQuotaExceededError(error)) {
+      pauseEmailSending(error, failureLabel);
+    }
+    console.error(`${failureLabel}:`, error?.message || error);
+    return false;
+  }
+};
 
 const escapeHtml = (value) =>
   String(value ?? "")
@@ -93,12 +240,12 @@ const sendWelcomeEmail = async (userData) => {
     }),
   };
 
-  try {
-    await transporter.sendMail(mailOptions);
-    console.log("Welcome email sent to:", userData?.email);
-  } catch (error) {
-    console.error("Welcome Email Failed:", error.message);
-  }
+  return sendMailWithPolicy({
+    category: "welcome",
+    mailOptions,
+    failureLabel: "Welcome Email Failed",
+    successMessage: `Welcome email sent to: ${userData?.email}`,
+  });
 };
 
 const sendLoginAlert = async (userData) => {
@@ -122,13 +269,12 @@ const sendLoginAlert = async (userData) => {
       `,
     }),
   };
-  try {
-    await transporter.sendMail(mailOptions);
-    return true;
-  } catch (error) {
-    console.error("Login Alert Failed:", error.message);
-    return false;
-  }
+
+  return sendMailWithPolicy({
+    category: "login_alert",
+    mailOptions,
+    failureLabel: "Login Alert Failed",
+  });
 };
 
 const sendPasswordResetEmail = async (userData, resetUrl) => {
@@ -166,17 +312,26 @@ const sendPasswordResetEmail = async (userData, resetUrl) => {
     }),
   };
 
-  try {
-    await transporter.sendMail(mailOptions);
-    return true;
-  } catch (error) {
-    console.error("Password Reset Email Failed:", error.message);
-    return false;
-  }
+  return sendMailWithPolicy({
+    category: "password_reset",
+    mailOptions,
+    failureLabel: "Password Reset Email Failed",
+  });
 };
 
 const sendEventBookConfirmationEmail = async (userData, transactionId, amount, billData = {}) => {
   try {
+    const requestedRecipient = userData?.email || billData?.email || null;
+    if (
+      shouldSkipEmail({
+        category: "payment_confirmation",
+        to: requestedRecipient,
+        failureLabel: "Payment Email Failed",
+      })
+    ) {
+      return false;
+    }
+
     const billArtifacts = await createPaymentBillArtifactsFromPaymentData({
       userData,
       transactionId,
@@ -303,11 +458,14 @@ const sendEventBookConfirmationEmail = async (userData, transactionId, amount, b
       }),
     };
 
-    await transporter.sendMail(mailOptions);
-    console.log("Payment confirmation email sent to:", participantEmail);
-    return true;
+    return sendMailWithPolicy({
+      category: "payment_confirmation",
+      mailOptions,
+      failureLabel: "Payment Email Failed",
+      successMessage: `Payment confirmation email sent to: ${participantEmail}`,
+    });
   } catch (error) {
-    console.error("Payment Email Failed:", error.message);
+    console.error("Payment Email Failed:", error?.message || error);
     return false;
   }
 };
@@ -339,11 +497,12 @@ const sendCartChangeEmail = async (userData, action, item) => {
       `,
     }),
   };
-  try {
-    await transporter.sendMail(mailOptions);
-  } catch (err) {
-    console.error("Cart Change Email Failed:", err?.message || err);
-  }
+
+  return sendMailWithPolicy({
+    category: "cart_change",
+    mailOptions,
+    failureLabel: "Cart Change Email Failed",
+  });
 };
 
 const sendRegistrationReminderEmail = async (userData, registrationId, details = {}) => {
@@ -380,13 +539,12 @@ const sendRegistrationReminderEmail = async (userData, registrationId, details =
       `,
     }),
   };
-  try {
-    await transporter.sendMail(mailOptions);
-    return true;
-  } catch (err) {
-    console.error("Registration Reminder Failed:", err?.message || err);
-    return false;
-  }
+
+  return sendMailWithPolicy({
+    category: "registration_reminder",
+    mailOptions,
+    failureLabel: "Registration Reminder Failed",
+  });
 };
 
 const sendFailedPaymentEmail = async (userData, details) => {
@@ -427,11 +585,12 @@ const sendFailedPaymentEmail = async (userData, details) => {
       `,
     }),
   };
-  try {
-    await transporter.sendMail(mailOptions);
-  } catch (err) {
-    console.error("Failed Payment Email Failed:", err?.message || err);
-  }
+
+  return sendMailWithPolicy({
+    category: "failed_payment",
+    mailOptions,
+    failureLabel: "Failed Payment Email Failed",
+  });
 };
 
 const sendAdminNotification = async (log) => {
@@ -458,15 +617,16 @@ const sendAdminNotification = async (log) => {
       `,
     }),
   };
-  try {
-    await transporter.sendMail(mailOptions);
-  } catch (err) {
-    console.error("Admin Notification Failed:", err?.message || err);
-  }
+
+  return sendMailWithPolicy({
+    category: "admin_notification",
+    mailOptions,
+    failureLabel: "Admin Notification Failed",
+  });
 };
 
 const sendEmail = async (to, subject, html, attachments = []) => {
-  if (!to) return;
+  if (!to) return false;
   const mailOptions = {
     from: process.env.EMAIL_USER,
     to,
@@ -474,11 +634,12 @@ const sendEmail = async (to, subject, html, attachments = []) => {
     html,
     attachments,
   };
-  try {
-    await transporter.sendMail(mailOptions);
-  } catch (err) {
-    console.error("Generic sendEmail failed:", err?.message || err);
-  }
+
+  return sendMailWithPolicy({
+    category: "generic",
+    mailOptions,
+    failureLabel: "Generic sendEmail failed",
+  });
 };
 
 module.exports = {
